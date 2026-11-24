@@ -19,6 +19,8 @@ class NodeApp {
   void serialCommands();
   bool initializeSensor(bool resetDevice);
   bool startSensorWithRecovery(const char* trigger, bool resetDevice);
+  bool probeExternalClock();
+  void enterFault(const char* reason);
   void sensorSampleTest();
   void acceptStart(const WireProtocol::Header&, const WireProtocol::StartOptions&);
   void stop();
@@ -28,6 +30,7 @@ class NodeApp {
   void report(uint8_t type);
   uint16_t flags() const;
   bool samplingClockHealthy() const;
+  const char* clockSourceName() const;
   uint64_t epoch(uint64_t local) const;
   void resetEdges();
   void detachSensorInterrupt();
@@ -52,6 +55,8 @@ class NodeApp {
   uint32_t run_ = 0, sequence_ = 0, duration_ = 0, lostSamples_ = 0, lostPackets_ = 0;
   uint32_t replyRun_ = 0, replyAt_ = 0, lastStatus_ = 0, lastLog_ = 0;
   uint32_t lastFifoPollMs_ = 0;
+  uint64_t lastSampleUs_ = 0;
+  uint32_t clockConfigWatchMs_ = 0;
   uint64_t startEpoch_ = 0, firstEpoch_ = 0, lastEpoch_ = 0, anchorEpoch_ = 0, anchorLocal_ = 0;
   uint16_t lastFifoTimestampTicks_ = 0;
   bool haveLastFifoTimestamp_ = false;

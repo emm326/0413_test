@@ -1,5 +1,8 @@
 #pragma once
 #include <stdint.h>
+#ifndef APP_CLOCK_SI5351
+#define APP_CLOCK_SI5351 0
+#endif
 #ifndef APP_DEVICE_ID_VALUE
 #error "Choose an explicit board/sensor environment"
 #endif
@@ -19,12 +22,19 @@
 #define APP_BENCH_EPOCH_US 1767225600000000ULL  // 2026-01-01T00:00:00Z
 #endif
 namespace Config {
+constexpr bool si5351Clock = APP_CLOCK_SI5351 != 0;
 constexpr uint16_t nodeId = APP_NODE_ID;
 static_assert(nodeId >= 1001 && nodeId <= 1008, "APP_NODE_ID must be 1001..1008");
 constexpr float uplinkMHzFor(uint16_t id) {
   return 470.3f + float(id - 1001) * 0.2f;
 }
 constexpr uint32_t clockHz = 32000;
+constexpr bool samplingRateAllowed(uint16_t rate) {
+  return rate == 50 || rate == 100;
+}
+constexpr uint8_t spreadingFactorForRate(uint16_t rate) {
+  return rate == 100 ? 5 : 6;
+}
 constexpr uint32_t serialBaud = 460800;
 constexpr uint32_t gpsBaud = 115200;
 constexpr float controlMHz = 470.3f;

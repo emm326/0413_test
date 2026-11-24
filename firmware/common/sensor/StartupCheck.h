@@ -25,8 +25,9 @@ struct StartupCheck {
 // authoritative startup evidence.
 // External-clock mode additionally requires the 32 kHz board-side loopback.
 constexpr bool startupPassed(const StartupCheck& check,
-                             bool requireExternalClock = true) {
-  return (!requireExternalClock ||
+                             bool requireExternalClock = true,
+                             bool requireClockEdges = true) {
+  return (!requireExternalClock || !requireClockEdges ||
           (check.clockEdges >= startupExternalClockMinEdges &&
            check.clockEdges <= startupExternalClockMaxEdges)) &&
          check.dataReadyEdges <= 30 &&

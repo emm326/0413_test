@@ -1,12 +1,123 @@
 #include "SampleClock.h"
 
+#include "Config.h"
+#include "SelectedBoard.h"
+
+#if APP_CLOCK_SI5351
+
+bool SampleClock::begin(int) {
+  configured_ = device_.begin(Wire, Board::clockSda, Board::clockScl);
+  outputEnabled_ = configured_;
+  configFailed_ = !configured_;
+  measurement_.reset();
+  Serial.printf("CLOCK_SI5351,ready=%u,sda=%u,scl=%u,hz=%.3f,error=%s\n",
+                configured_ ? 1 : 0, Board::clockSda, Board::clockScl,
+                device_.configuredHz(), device_.lastError());
+  return configured_;
+}
+
+bool SampleClock::setOutputEnabled(bool enabled) {
+  const bool ok = enabled ? device_.setEnabled(true) : device_.setEnabled(false);
+  outputEnabled_ = enabled && ok;
+  configured_ = configured_ && ok;
+  measurement_.reset();
+  if (!enabled) {
+    configured_ = device_.configured();
+  }
+  Serial.printf("CLOCK_SI5351_OUTPUT,enabled=%u,ok=%u,error=%s\n",
+                enabled ? 1 : 0, ok ? 1 : 0, device_.lastError());
+  return ok;
+}
+
+bool SampleClock::verifyOutput(uint32_t, uint32_t, uint32_t) {
+  if (!configured_ || !outputEnabled_) {
+    return false;
+  }
+  return device_.verifyConfig();
+}
+
+uint32_t SampleClock::measureEdges(uint32_t) { return 0; }
+
+bool SampleClock::recover() {
+  const bool ok = device_.configure32k();
+  configured_ = ok;
+  outputEnabled_ = ok;
+  measurement_.reset();
+  return ok;
+}
+
+bool SampleClock::padUsable() const { return configured_; }
+
+void SampleClock::update(bool) {}
+
+uint64_t SampleClock::edgeCount() const { return 0; }
+
+bool SampleClock::measured() const { return measurement_.measured(); }
+
+bool SampleClock::healthy() const {
+  return configured_ && outputEnabled_ && measurement_.measured() &&
+         measurement_.ppm() >= -100.0 && measurement_.ppm() <= 100.0;
+}
+
+float SampleClock::hz() const {
+  return measurement_.measured() ? static_cast<float>(measurement_.hz()) : 0.0f;
+}
+
+float SampleClock::ppm() const {
+  return measurement_.measured() ? static_cast<float>(measurement_.ppm()) : 0.0f;
+}
+
+bool SampleClock::configValid() {
+  if (!configured_) {
+    return false;
+  }
+  const bool valid = device_.verifyConfig();
+  configFailed_ = !valid;
+  return valid;
+}
+
+bool SampleClock::observeTimestamp(uint16_t timestamp, uint64_t localUs) {
+  if (!configured_ || !outputEnabled_) {
+    return false;
+  }
+  ClockMeasurement completed;
+  if (!measurement_.add(timestamp, localUs, completed)) {
+    return false;
+  }
+  Serial.printf("CLOCK_TIMESTAMP_MEASUREMENT,hz=%.4f,ppm=%.2f,ticks=%llu,"
+                "elapsed_us=%llu,samples=%lu,ok=%u\n",
+                completed.hz, completed.ppm,
+                (unsigned long long)completed.ticks,
+                (unsigned long long)completed.elapsedUs,
+                (unsigned long)completed.samples,
+                completed.ppm >= -100.0 && completed.ppm <= 100.0 ? 1 : 0);
+  return true;
+}
+
+void SampleClock::resetMeasurement() { measurement_.reset(); }
+
+uint32_t SampleClock::measurementSamples() const {
+  return measurement_.samples();
+}
+
+uint64_t SampleClock::measurementTicks() const { return measurement_.ticks(); }
+
+uint64_t SampleClock::measurementElapsedUs() const {
+  return measurement_.elapsedUs();
+}
+
+const char* SampleClock::lastError() const { return device_.lastError(); }
+
+void IRAM_ATTR SampleClock::onPps(uint64_t) {}
+
+#else
+
 #include <driver/gpio.h>
 #include <driver/mcpwm.h>
 #include <driver/pcnt.h>
 #include <hal/gpio_ll.h>
 #include <soc/pcnt_struct.h>
 
-#include "Config.h"
 namespace {
 // The 32 kHz CLKIN carrier comes from MCPWM unit 0/timer 0. The APB clock is
 // 80 MHz, so 32 kHz is an exact divide-by-2500. This replaces the earlier LEDC
@@ -301,3 +412,22 @@ void SampleClock::update(bool ppsHealthy) {
     seconds_ = 0;
   }
 }
+
+bool SampleClock::padUsable() const { return padOk_; }
+uint64_t SampleClock::edgeCount() const { return edges(); }
+bool SampleClock::measured() const { return measured_; }
+bool SampleClock::healthy() const { return measured_ && abs(ppm_) <= 100.0f; }
+float SampleClock::hz() const { return measuredHz_; }
+float SampleClock::ppm() const { return ppm_; }
+bool SampleClock::configValid() { return padOk_ && outputPin_ >= 0; }
+bool SampleClock::observeTimestamp(uint16_t, uint64_t) { return false; }
+void SampleClock::resetMeasurement() {
+  measured_ = false;
+  measuredHz_ = 0.0f;
+  ppm_ = 0.0f;
+}
+uint32_t SampleClock::measurementSamples() const { return 0; }
+uint64_t SampleClock::measurementTicks() const { return 0; }
+uint64_t SampleClock::measurementElapsedUs() const { return 0; }
+const char* SampleClock::lastError() const { return "not_applicable"; }
+#endif

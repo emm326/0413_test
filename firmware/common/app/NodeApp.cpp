@@ -47,26 +47,40 @@ void NodeApp::begin() {
   Serial.printf("BOOT,version=%s,board=%s,sensor=%s,id=%u,uplink=%.1f,clock=32000,packet=180\n",
                 APP_FIRMWARE_VERSION, Board::name, sensor_.name(), Config::nodeId,
                 Config::uplinkMHz);
+  clockConfigWatchMs_ = millis();
   clockOutputReady_ = clock_.begin(Board::clockOut);
   for (uint8_t attempt = 2; attempt <= 3 && !clockOutputReady_; ++attempt) {
     Serial.printf("CLOCK_REINIT,attempt=%u\n", attempt);
     delay(10);
     clockOutputReady_ = clock_.begin(Board::clockOut);
+    clockConfigWatchMs_ = millis();
   }
   externalClock_ = clockOutputReady_;
   clockOutputBlocked_ = !clockOutputReady_;
+#if APP_CLOCK_SI5351
+  if (!clockOutputReady_) {
+    sensorReady_ = false;
+    faultReason_ = strncmp(clock_.lastError(), "i2c", 3) == 0
+                       ? "si5351_i2c"
+                       : "si5351_config";
+  }
+#else
   if (clockOutputReady_) {
     // Let the carrier and PCNT input path settle before measuring.
     delay(100);
     clockWatchEdges_ = clock_.edgeCount();
     clockWatchMs_ = millis();
   }
-  Serial.printf("CLOCK_OUTPUT,ready=%u,source=%s,pad_usable=%u\n",
-                clockOutputReady_ ? 1 : 0,
-                clockOutputReady_ ? "external" : "sensor_internal",
-                clock_.padUsable() ? 1 : 0);
+#endif
+  Serial.printf("CLOCK_OUTPUT,ready=%u,source=%s,pad_usable=%u,detail=%s\n",
+                clockOutputReady_ ? 1 : 0, clockSourceName(),
+                clock_.padUsable() ? 1 : 0, clock_.lastError());
   gps_.setPpsObserver(SampleClock::onPps);
-#if defined(APP_BOARD_EORA) && defined(APP_SENSOR_IIM42652)
+#if APP_CLOCK_SI5351
+  if (clockOutputReady_) {
+    sensorReady_ = startSensorWithRecovery("boot", false);
+  }
+#elif defined(APP_BOARD_EORA) && defined(APP_SENSOR_IIM42652)
   sensorReady_ = startSensorWithRecovery("boot", false);
 #else
   sensorReady_ = startSensorWithRecovery("boot", true);
@@ -85,16 +99,32 @@ void NodeApp::begin() {
 #else
   radioReady_ = true;
 #endif
-  // External-clock mode is preferred but not mandatory: the IIM42652 can use
-  // its internal oscillator, which keeps sampling alive when the board-side
-  // CLKIN pin is unusable.
-  faultReason_ = sensorReady_ ? (radioReady_ ? "none" : "radio_init") : "sensor_startup";
-  state_ = sensorReady_ && radioReady_ ? Waiting : Fault;
+#if APP_CLOCK_SI5351
+  if (sensorReady_ && externalClock_ && !clock_.measured()) {
+    sensorReady_ = probeExternalClock();
+    if (!sensorReady_) {
+      faultReason_ = clock_.measured() ? "clock_drift" : "clock_missing";
+    }
+  }
+#endif
+  if (!sensorReady_ && !strcmp(faultReason_, "none")) {
+    faultReason_ = "sensor_startup";
+  }
+  if (!radioReady_ && !strcmp(faultReason_, "none")) {
+    faultReason_ = "radio_init";
+  }
+  state_ = sensorReady_ && radioReady_ && !strcmp(faultReason_, "none")
+               ? Waiting
+               : Fault;
   Serial.printf("READY,sensor=%u,radio=%u,clock_output=%u,clock_source=%s,"
                 "clock_measurement=%s\n",
                 sensorReady_, radioReady_, clockOutputReady_,
-                externalClock_ ? "external" : "sensor_internal",
+                clockSourceName(),
+#if APP_CLOCK_SI5351
+                clock_.measured() ? "fifo_timestamp_20s" : "not_measured");
+#else
                 externalClock_ ? "wait_60_pps" : "sensor_internal_fifo");
+#endif
   lastStatus_ = millis() + ((Config::nodeId - 1001) % 16) * 120;
 }
 bool NodeApp::initializeSensor(bool resetDevice) {
@@ -105,9 +135,50 @@ bool NodeApp::initializeSensor(bool resetDevice) {
   pinMode(Board::sensorInt, INPUT_PULLDOWN);
   // The sensor requires a live CLKIN in RTC mode. Probe it once per boot, but
   // do not repeat the same failed hardware probe on every sensor retry.
+#if APP_CLOCK_SI5351
+  // Si5351 output has no board-side loopback. Verify the register profile
+  // instead of counting GPIO edges, and never fall back to the internal
+  // oscillator when the external clock is unavailable.
   if (!clockOutputReady_ && !clockOutputBlocked_) {
     Serial.println("CLOCK_REINIT,reason=not_ready");
     clockOutputReady_ = clock_.begin(Board::clockOut);
+    clockConfigWatchMs_ = millis();
+  }
+  bool clockAlive = clockOutputReady_ && clock_.verifyOutput(0, 0, 0);
+  if (!clockAlive && !clockOutputBlocked_) {
+    Serial.println("CLOCK_VERIFY_FAILED,recover=1");
+    for (uint8_t attempt = 1; attempt <= 5 && !clockAlive; ++attempt) {
+      const bool rebuilt = clock_.recover();
+      clockAlive = rebuilt && clock_.verifyOutput(0, 0, 0);
+      Serial.printf("CLOCK_RECOVER,attempt=%u,rebuilt=%u,ok=%u,detail=%s\n",
+                    attempt, rebuilt ? 1 : 0, clockAlive ? 1 : 0,
+                    clock_.lastError());
+      if (!clockAlive) {
+        delay(10);
+      }
+    }
+  }
+  clockOutputReady_ = clockAlive;
+  externalClock_ = clockAlive;
+  clockOutputBlocked_ = !clockAlive;
+  if (!clockAlive) {
+    faultReason_ = strncmp(clock_.lastError(), "i2c", 3) == 0
+                       ? "si5351_i2c"
+                       : "si5351_config";
+    detachSensorInterrupt();
+    Serial.printf("CLOCK_SOURCE,source=%s,pad_usable=%u,reason=%s,"
+                  "fallback=0,capture_blocked=1\n",
+                  clockSourceName(), clock_.padUsable() ? 1 : 0, faultReason_);
+    return false;
+  }
+  // Always request external CLKIN in Si5351 builds. Passing false here would
+  // silently select the sensor's internal oscillator.
+  bool initialized = sensor_.begin(resetDevice, true);
+#else
+  if (!clockOutputReady_ && !clockOutputBlocked_) {
+    Serial.println("CLOCK_REINIT,reason=not_ready");
+    clockOutputReady_ = clock_.begin(Board::clockOut);
+    clockConfigWatchMs_ = millis();
   }
   bool clockAlive =
       clockOutputReady_ && clock_.verifyOutput(kExternalClockVerifyMs, kExternalClockMinEdges, kExternalClockMaxEdges);
@@ -131,8 +202,8 @@ bool NodeApp::initializeSensor(bool resetDevice) {
   externalClock_ = clockAlive;
   if (!externalClock_) {
     if (!clockOutputBlocked_) {
-      Serial.printf("CLOCK_SOURCE,source=sensor_internal,pad_usable=%u,"
-                    "reason=clkin_unavailable\n",
+      Serial.printf("CLOCK_SOURCE,source=%s,pad_usable=%u,"
+                    "reason=clkin_unavailable\n", clockSourceName(),
                     clock_.padUsable() ? 1 : 0);
     }
     clockOutputBlocked_ = true;
@@ -140,6 +211,7 @@ bool NodeApp::initializeSensor(bool resetDevice) {
     clockOutputBlocked_ = false;
   }
   bool initialized = sensor_.begin(resetDevice, externalClock_);
+#endif
   SensorChecks::StartupCheck last = {};
   bool passed = false;
   // Run the complete start/measure cycle. A marginal INT1 line can fail one
@@ -179,7 +251,7 @@ bool NodeApp::initializeSensor(bool resetDevice) {
       sensor_.standby();
       detachSensorInterrupt();
       resetEdges();
-      ok = SensorChecks::startupPassed(check, externalClock_);
+      ok = SensorChecks::startupPassed(check, externalClock_, !Config::si5351Clock);
       last = check;
       Serial.printf("SENSOR_CHECK_ATTEMPT,attempt=%u,drdy=%lu,fifo_samples=%u,"
                     "clock_edges=%llu,sample_valid=%u,identity_ok=%u,ok=%u\n",
@@ -193,13 +265,10 @@ bool NodeApp::initializeSensor(bool resetDevice) {
   };
   if (initialized)
     passed = runStartupChecks();
-  // GPIO36 can pass the boot self-test and then lose the carrier. Do not
-  // leave the node faulted: stop CLKIN, let the sensor use its internal
-  // oscillator, and rerun the same startup evidence checks. External clock is
-  // preferred, but a stable internal-clock node is usable.
-  // Fall back only when the measured external clock is outside the allowed
-  // edge band. A failed check with a healthy clock (for example a FIFO count
-  // outside the startup window) must not disable a working CLKIN.
+#if !APP_CLOCK_SI5351
+  // Old MCPWM builds may fall back to the sensor oscillator only when the
+  // measured GPIO carrier is outside the allowed edge band. Si5351 builds must
+  // not enter this path.
   const bool externalClockOutOfRange =
       !initialized ||
       last.clockEdges < SensorChecks::startupExternalClockMinEdges ||
@@ -216,6 +285,7 @@ bool NodeApp::initializeSensor(bool resetDevice) {
     initialized = sensor_.begin(false, false);
     passed = initialized && runStartupChecks();
   }
+#endif
   startupFailure_ = passed ? "none" : (initialized ? "startup_checks"
                                                         : "vendor_init");
   Serial.printf("SENSOR_CHECK,init=%u,executed=%u,drdy=%lu,fifo_samples=%u,"
@@ -223,7 +293,7 @@ bool NodeApp::initializeSensor(bool resetDevice) {
                 "fifo_bytes=%u,int1_level=%u,failure=%s,ok=%u\n",
                 initialized, initialized, (unsigned long)last.dataReadyEdges,
                 last.fifoSamples, (unsigned long long)last.clockEdges,
-                externalClock_ ? "external" : "sensor_internal",
+                clockSourceName(),
                 last.sampleValid, last.identityValid, sensor_.lastFifoBytes(),
                 digitalRead(Board::sensorInt), startupFailure_, passed);
   if (!passed) {
@@ -258,11 +328,96 @@ bool NodeApp::startSensorWithRecovery(const char* trigger, bool resetDevice) {
       delay(SensorChecks::sensorStartupRetryDelayMs);
     }
   }
-  faultReason_ = "sensor_startup";
+  // Keep a clock failure reason (si5351_i2c or si5351_config). Replacing it
+  // with sensor_startup would hide why no sensor was started.
+  if (!strcmp(faultReason_, "none")) {
+    faultReason_ = "sensor_startup";
+  }
   Serial.printf("SENSOR_STARTUP_END,trigger=%s,ok=0,attempts=%u,"
                 "failure=%s\n",
                 trigger, sensorStartupAttempts_, startupFailure_);
   return false;
+}
+bool NodeApp::probeExternalClock() {
+#if !APP_CLOCK_SI5351
+  return clock_.measured() && clock_.healthy();
+#else
+  if (!externalClock_ || !clockOutputReady_) {
+    Serial.printf("CLOCK_PROBE,ok=0,reason=clock_not_ready,detail=%s\n",
+                  clock_.lastError());
+    return false;
+  }
+  clock_.resetMeasurement();
+  lastSampleUs_ = esp_timer_get_time();
+  const uint64_t started = lastSampleUs_;
+  uint32_t valid = 0, invalid = 0, countFailures = 0;
+  bool timestampsPresent = true;
+  sensor_.flush();
+  sensor_.start();
+  while (!clock_.measured() && esp_timer_get_time() - started < 25000000ULL) {
+    const uint16_t available = sensor_.available();
+    if (!sensor_.fifoCountValid() || !sensor_.lastFifoReadOk()) {
+      ++countFailures;
+      clock_.resetMeasurement();
+      sensor_.flush();
+      if (countFailures >= 3) {
+        break;
+      }
+      delay(20);
+      continue;
+    }
+    for (uint16_t i = 0; i < available; ++i) {
+      AccelDriver::FifoSample item = {};
+      if (!sensor_.read(item)) {
+        ++invalid;
+        continue;
+      }
+      const uint64_t local = esp_timer_get_time();
+      lastSampleUs_ = local;
+      ++valid;
+      if (item.timed) {
+        clock_.observeTimestamp(item.timestamp, local);
+      } else {
+        timestampsPresent = false;
+      }
+    }
+    if (esp_timer_get_time() - lastSampleUs_ > 250000ULL) {
+      break;
+    }
+    delay(2);
+  }
+  sensor_.standby();
+  const bool ok = timestampsPresent && valid > 0 &&
+                  clock_.measured() && clock_.healthy();
+  Serial.printf("CLOCK_PROBE,ok=%u,hz=%.4f,ppm=%.2f,ticks=%llu,"
+                "elapsed_us=%llu,samples=%lu,valid=%lu,invalid=%lu,"
+                "fifo_failures=%lu,timestamps=%u,detail=%s\n",
+                ok ? 1 : 0, clock_.hz(), clock_.ppm(),
+                (unsigned long long)clock_.measurementTicks(),
+                (unsigned long long)clock_.measurementElapsedUs(),
+                (unsigned long)clock_.measurementSamples(), (unsigned long)valid,
+                (unsigned long)invalid, (unsigned long)countFailures,
+                timestampsPresent ? 1 : 0, clock_.lastError());
+  if (!ok) {
+    Serial.println("CLOCK_PROBE_FAULT,fallback=0,capture_blocked=1");
+  }
+  return ok;
+#endif
+}
+
+void NodeApp::enterFault(const char* reason) {
+  gap_ = true;
+  if (sensorActive_) {
+    sensor_.standby();
+    detachSensorInterrupt();
+    sensorActive_ = false;
+  }
+  flush(true);
+  sensorReady_ = false;
+  externalClock_ = false;
+  faultReason_ = reason;
+  state_ = WireProtocol::Fault;
+  Serial.printf("NODE_FAULT,reason=%s,capture_blocked=1,fallback=0\n", reason);
 }
 void NodeApp::sensorSampleTest() {
   if (!SensorChecks::canRetry(state_, sensorActive_, queue_.size())) {
@@ -279,7 +434,7 @@ void NodeApp::sensorSampleTest() {
   Serial.printf("SENSOR_SAMPLE_TEST_BEGIN,clock=internal,rate=50,range_g=4,"
                 "target=20,synchronized=0,sensor_reset=0,clkin_output_high_z=%u,"
                 "prior_clock_source=%s\n",
-                isolated, hadExternalClock ? "external" : "sensor_internal");
+                isolated, clockSourceName());
   const bool configured = isolated && sensor_.begin(false, false) &&
                           sensor_.configure(50, 4);
   uint16_t captured = 0;
@@ -320,11 +475,22 @@ void NodeApp::sensorSampleTest() {
     Serial.printf("SENSOR_CLOCK_RESTORE,output_enabled=%u,"
                   "verified_50ms=%u,pps_recalibration=1\n",
                   restored ? 1 : 0, restored ? 1 : 0);
+#if APP_CLOCK_SI5351
+    if (!restored) {
+      enterFault("si5351_config");
+      return;
+    }
+#endif
   } else {
     clockOutputReady_ = false;
     externalClock_ = false;
     clockOutputBlocked_ = true;
-    Serial.println("SENSOR_CLOCK_RESTORE,skipped=1,source=sensor_internal");
+    Serial.printf("SENSOR_CLOCK_RESTORE,skipped=1,source=%s\n",
+                  clockSourceName());
+#if APP_CLOCK_SI5351
+    enterFault("si5351_config");
+    return;
+#endif
   }
   // The internal-clock diagnostic never authorizes synchronized acquisition.
   sensorReady_ = startSensorWithRecovery("sample_test_restore", false);
@@ -351,12 +517,19 @@ uint16_t NodeApp::flags() const {
 bool NodeApp::samplingClockHealthy() const {
   return SensorChecks::clockReadyForCapture(externalClock_, clock_.healthy(), sensorReady_);
 }
+const char* NodeApp::clockSourceName() const {
+#if APP_CLOCK_SI5351
+  return externalClock_ ? "external" : "clock_fault";
+#else
+  return externalClock_ ? "external" : "sensor_internal";
+#endif
+}
 void NodeApp::tick() {
   gps_.update();
   clock_.update(gps_.healthy());
-  // The board-side 32 kHz carrier can pass presence checks but fail the
-  // frequency tolerance. If that happens while idle, switch to the sensor's
-  // internal oscillator instead of leaving capture blocked forever.
+#if !APP_CLOCK_SI5351
+  // The old MCPWM carrier can pass presence checks but fail the frequency
+  // tolerance. Only legacy builds may fall back to the sensor oscillator.
   if (externalClock_ && gps_.healthy() && clock_.measured() &&
       !clock_.healthy() && state_ == Waiting && !sensorActive_ &&
       queue_.size() == 0) {
@@ -375,6 +548,33 @@ void NodeApp::tick() {
                   "fault_reason=%s\n",
                   sensorReady_, state_, faultReason_);
   }
+#else
+  if (externalClock_ && state_ != WireProtocol::Fault) {
+    if (clock_.measured() && !clock_.healthy()) {
+      Serial.printf("CLOCK_FAULT,reason=clock_drift,hz=%.4f,ppm=%.2f\n",
+                    clock_.hz(), clock_.ppm());
+      enterFault("clock_drift");
+    }
+    if (state_ != WireProtocol::Fault &&
+        static_cast<uint32_t>(millis() - clockConfigWatchMs_) >= 5000) {
+      clockConfigWatchMs_ = millis();
+      if (!clock_.configValid()) {
+        const char* reason =
+            strncmp(clock_.lastError(), "i2c", 3) == 0 ? "si5351_i2c"
+                                                       : "si5351_config";
+        Serial.printf("CLOCK_FAULT,reason=%s,detail=%s\n", reason,
+                      clock_.lastError());
+        enterFault(reason);
+      }
+    }
+    if (state_ != WireProtocol::Fault && sensorActive_ &&
+        esp_timer_get_time() - lastSampleUs_ > 250000ULL) {
+      Serial.printf("CLOCK_FAULT,reason=clock_missing,last_sample_age_us=%llu\n",
+                    (unsigned long long)(esp_timer_get_time() - lastSampleUs_));
+      enterFault("clock_missing");
+    }
+  }
+#endif
   if (gps_.healthy()) {
     anchorEpoch_ = gps_.epochUsAtLastPps();
     anchorLocal_ = gps_.localUs64AtLastPps();
@@ -383,6 +583,7 @@ void NodeApp::tick() {
   if (radioReady_)
     Radio::update();
 #endif
+#if !APP_CLOCK_SI5351
   // Clock watchdog: the MCPWM loopback must keep producing ~32 kHz. Two bad
   // 1 s windows in a row trigger one full route restore.
   if (clockOutputReady_ && state_ != WireProtocol::Fault &&
@@ -437,6 +638,7 @@ void NodeApp::tick() {
       clockWatchFaults_ = 0;
     }
   }
+#endif
   serialCommands();
   commands();
   const uint64_t now = epoch(esp_timer_get_time());
@@ -452,6 +654,7 @@ void NodeApp::tick() {
       attachInterrupt(digitalPinToInterrupt(Board::sensorInt), dataReady, RISING);
       intAttached_ = true;
       resetEdges();
+      lastSampleUs_ = esp_timer_get_time();
       sensor_.start();
       // Give the first FIFO records time to appear before the first count read.
       delay(100);
@@ -489,7 +692,7 @@ void NodeApp::tick() {
         "startup_attempts=%u,startup_failure=%s,fault_reason=%s\n",
         Config::nodeId, state_, gps_.healthy(), clock_.hz(), clock_.ppm(),
         samplingClockHealthy() ? 1 : 0,
-        externalClock_ ? "external" : "sensor_internal", queue_.size(),
+        clockSourceName(), queue_.size(),
         (unsigned long)lostSamples_, (unsigned long)lostPackets_,
         sensorStartupAttempts_, startupFailure_, faultReason_);
   }
@@ -512,10 +715,9 @@ void NodeApp::acceptStart(const Header& h, const StartOptions& options) {
     result_ = NotReady;
     return;
   }
-  if ((h.rate != 50 && h.rate != 100) ||
+  if (!Config::samplingRateAllowed(h.rate) ||
       (h.range != 2 && h.range != 4 && h.range != 8 && h.range != 16) || options.sf < 5 ||
-      options.sf > 7 || (h.rate == 50 && options.sf != 6) ||
-      (h.rate == 100 && options.sf != 5) ||
+      options.sf > 7 || options.sf != Config::spreadingFactorForRate(h.rate) ||
       (options.uplinkMHz != 0 &&
        (options.uplinkMHz < Config::uplinkMHz - 0.01f ||
         options.uplinkMHz > Config::uplinkMHz + 0.01f))) {
@@ -678,13 +880,36 @@ void NodeApp::serialCommands() {
         Serial.println("SENSOR_RETRY,ok=0,reason=busy,reset=0");
         continue;
       }
+#if APP_CLOCK_SI5351
+      clockOutputReady_ = clock_.begin(Board::clockOut);
+      externalClock_ = clockOutputReady_;
+      clockOutputBlocked_ = !clockOutputReady_;
+      const bool sensorStarted =
+          clockOutputReady_ && startSensorWithRecovery("command", false);
+      sensorReady_ = sensorStarted;
+      if (sensorStarted) {
+        sensorReady_ = probeExternalClock();
+      }
+      if (!clockOutputReady_) {
+        faultReason_ = strncmp(clock_.lastError(), "i2c", 3) == 0
+                           ? "si5351_i2c"
+                           : "si5351_config";
+      } else if (!sensorStarted) {
+        faultReason_ = "sensor_startup";
+      } else if (!sensorReady_) {
+        faultReason_ = clock_.measured() ? "clock_drift" : "clock_missing";
+      } else {
+        faultReason_ = radioReady_ ? "none" : "radio_init";
+      }
+#else
       sensorReady_ = startSensorWithRecovery("command", false);
-      // External-clock mode is preferred but not mandatory: the IIM42652 can use
-      // its internal oscillator, which keeps sampling alive when the board-side
-      // CLKIN pin is unusable.
+      // Legacy builds keep the sensor internal-clock fallback.
       faultReason_ =
           sensorReady_ ? (radioReady_ ? "none" : "radio_init") : "sensor_startup";
-      state_ = sensorReady_ && radioReady_ ? Waiting : Fault;
+#endif
+      state_ = sensorReady_ && radioReady_ && !strcmp(faultReason_, "none")
+                   ? Waiting
+                   : Fault;
       Serial.printf("SENSOR_RETRY,ok=%u,state=%u,fault_reason=%s,reset=0\n",
                     sensorReady_, state_, faultReason_);
       continue;
@@ -730,7 +955,7 @@ void NodeApp::serialCommands() {
       h.epochUs = when;
       h.rate = rate;
       h.range = range;
-      const uint8_t sf = rate == 100 ? 5 : 6;
+      const uint8_t sf = Config::spreadingFactorForRate(rate);
       StartOptions options = {Config::uplinkMHz, uint32_t(duration), sf, 0, 0xffff};
       acceptStart(h, options);
     } else
@@ -813,6 +1038,10 @@ void NodeApp::acquire() {
       continue;
     }
 
+    lastSampleUs_ = local;
+    if (item.timed) {
+      clock_.observeTimestamp(item.timestamp, local);
+    }
     // FIFO timestamp is a wrapping 16-bit 32 kHz counter value, not a
     // per-record interval. Subtract consecutive counter values with uint16
     // wrap semantics to recover the true ODR interval.
