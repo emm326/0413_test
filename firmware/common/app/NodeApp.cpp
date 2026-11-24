@@ -883,6 +883,55 @@ void NodeApp::serialCommands() {
 #endif
       continue;
     }
+    if (!strcmp(serialLine_, "SENSOR_WHOAMI")) {
+      // Read-only identity probe: works before init so a driver/part mismatch
+      // shows up as a raw register value instead of a generic init failure.
+      if (sensorActive_ || queue_.size()) {
+        Serial.println("SENSOR_WHOAMI,ok=0,reason=busy");
+        continue;
+      }
+      const uint8_t who = sensor_.readRegister(IimRegister::WHO_AM_I);
+      const uint8_t expected = sensor_.expectedIdentity();
+      const char* part = (who == 0x6F || who == 0x6C) ? "IIM-42652"
+                         : who == 0x6D                 ? "IIM-42352"
+                         : who == 0x00 || who == 0xFF  ? "no_response"
+                                                       : "unknown";
+      Serial.printf("SENSOR_WHOAMI,who=0x%02X,expected=0x%02X,part=%s,ok=%u\n",
+                    who, expected, part, who == expected ? 1 : 0);
+      continue;
+    }
+    if (!strcmp(serialLine_, "SENSOR_PIN_TEST")) {
+      // Read-only electrical check. A floating MISO reads high with the
+      // internal pull-up and low with the pull-down; a device that drives or
+      // shorts MISO low reads low in both cases.
+      if (sensorActive_ || queue_.size()) {
+        Serial.println("SENSOR_PIN_TEST,ok=0,reason=busy");
+        continue;
+      }
+      sensor_.linkTest();
+      pinMode(Board::sensorSck, INPUT_PULLUP);
+      pinMode(Board::sensorMosi, INPUT_PULLUP);
+      pinMode(Board::sensorMiso, INPUT_PULLUP);
+      pinMode(Board::sensorCs, INPUT_PULLUP);
+      delay(3);
+      const int sckPu = digitalRead(Board::sensorSck);
+      const int mosiPu = digitalRead(Board::sensorMosi);
+      const int misoPu = digitalRead(Board::sensorMiso);
+      const int csPu = digitalRead(Board::sensorCs);
+      pinMode(Board::sensorMiso, INPUT_PULLDOWN);
+      delay(3);
+      const int misoPd = digitalRead(Board::sensorMiso);
+      const char* verdict = (misoPu && !misoPd)   ? "miso_floating"
+                            : (!misoPu && !misoPd) ? "miso_stuck_low"
+                            : (misoPu && misoPd)   ? "miso_stuck_high"
+                                                   : "miso_ok";
+      Serial.printf(
+          "SENSOR_PIN_TEST,sck=%d,mosi=%d,cs=%d,miso_pullup=%d,"
+          "miso_pulldown=%d,verdict=%s\n",
+          sckPu, mosiPu, csPu, misoPu, misoPd, verdict);
+      sensor_.linkTest();
+      continue;
+    }
     if (!strcmp(serialLine_, "SENSOR_LINK_TEST")) {
       // This command is read-only and intentionally remains available in
       // Fault so an unresponsive sensor can still be diagnosed at boot.
@@ -902,6 +951,9 @@ void NodeApp::serialCommands() {
 #if defined(APP_BOARD_HELTEC)
       scanClockBus(Board::clockSda, Board::clockScl);
       scanClockBus(Board::clockScl, Board::clockSda);
+      // 17/18 are the Heltec on-board OLED bus. Wire.begin() does not reliably
+      // re-route an already-started bus, so these entries only confirm the
+      // first pair; treat them as informational, not a pin proof.
       scanClockBus(17, 18);
       scanClockBus(18, 17);
 #else
@@ -996,7 +1048,7 @@ void NodeApp::serialCommands() {
       acceptStart(h, options);
     } else
       Serial.println(
-          "COMMANDS: DIAG; SENSOR_RETRY; SENSOR_SAMPLE_TEST; SENSOR_LINK_TEST; SENSOR_I2C_SCAN; GPS_DIAG; GPS_SCAN; START_AT epoch_us 50|100 [range_g] [run_id] [duration_s]; STOP; STATUS");
+          "COMMANDS: DIAG; SENSOR_WHOAMI; SENSOR_PIN_TEST; SENSOR_RETRY; SENSOR_SAMPLE_TEST; SENSOR_LINK_TEST; SENSOR_I2C_SCAN; GPS_DIAG; GPS_SCAN; START_AT epoch_us 50|100 [range_g] [run_id] [duration_s]; STOP; STATUS");
   }
 }
 void NodeApp::acquire() {
