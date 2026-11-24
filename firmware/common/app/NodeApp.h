@@ -22,6 +22,9 @@ class NodeApp {
   bool probeExternalClock();
   void enterFault(const char* reason);
   void sensorSampleTest();
+#if APP_CLOCK_SI5351
+  void scanClockBus(uint8_t sda, uint8_t scl);
+#endif
   void acceptStart(const WireProtocol::Header&, const WireProtocol::StartOptions&);
   void stop();
   void acquire();

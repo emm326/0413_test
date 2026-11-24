@@ -698,6 +698,24 @@ void NodeApp::tick() {
   }
   delay(1);
 }
+#if APP_CLOCK_SI5351
+void NodeApp::scanClockBus(uint8_t sda, uint8_t scl) {
+  Wire.begin(sda, scl, 100000UL);
+  delay(5);
+  Serial.printf("CLOCK_I2C_SCAN_BEGIN,sda=%u,scl=%u\n", sda, scl);
+  uint8_t found = 0;
+  for (uint8_t address = 0x08; address < 0x78; ++address) {
+    Wire.beginTransmission(address);
+    if (Wire.endTransmission() == 0) {
+      Serial.printf("CLOCK_I2C_DEVICE,sda=%u,scl=%u,address=0x%02X\n",
+                    sda, scl, address);
+      ++found;
+    }
+  }
+  Serial.printf("CLOCK_I2C_SCAN_END,sda=%u,scl=%u,found=%u\n", sda, scl,
+                found);
+}
+#endif
 void NodeApp::acceptStart(const Header& h, const StartOptions& options) {
   replyRun_ = h.run;
   replyPending_ = true;
@@ -875,6 +893,24 @@ void NodeApp::serialCommands() {
       sensor_.linkTest();
       continue;
     }
+#if APP_CLOCK_SI5351
+    if (!strcmp(serialLine_, "CLOCK_I2C_SCAN")) {
+      if (sensorActive_ || queue_.size()) {
+        Serial.println("CLOCK_I2C_SCAN,ok=0,reason=busy");
+        continue;
+      }
+#if defined(APP_BOARD_HELTEC)
+      scanClockBus(Board::clockSda, Board::clockScl);
+      scanClockBus(Board::clockScl, Board::clockSda);
+      scanClockBus(17, 18);
+      scanClockBus(18, 17);
+#else
+      scanClockBus(Board::clockSda, Board::clockScl);
+      scanClockBus(Board::clockScl, Board::clockSda);
+#endif
+      continue;
+    }
+#endif
     if (!strcmp(serialLine_, "SENSOR_RETRY")) {
       if (!SensorChecks::canRetry(state_, sensorActive_, queue_.size())) {
         Serial.println("SENSOR_RETRY,ok=0,reason=busy,reset=0");

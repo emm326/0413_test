@@ -10,9 +10,11 @@ bool SampleClock::begin(int) {
   outputEnabled_ = configured_;
   configFailed_ = !configured_;
   measurement_.reset();
-  Serial.printf("CLOCK_SI5351,ready=%u,sda=%u,scl=%u,hz=%.3f,error=%s\n",
+  Serial.printf("CLOCK_SI5351,ready=%u,sda=%u,scl=%u,hz=%.3f,ppm_limit=%.1f,"
+                "error=%s\n",
                 configured_ ? 1 : 0, Board::clockSda, Board::clockScl,
-                device_.configuredHz(), device_.lastError());
+                device_.configuredHz(), Config::clockTolerancePpm,
+                device_.lastError());
   return configured_;
 }
 
@@ -56,7 +58,8 @@ bool SampleClock::measured() const { return measurement_.measured(); }
 
 bool SampleClock::healthy() const {
   return configured_ && outputEnabled_ && measurement_.measured() &&
-         measurement_.ppm() >= -100.0 && measurement_.ppm() <= 100.0;
+         measurement_.ppm() >= -Config::clockTolerancePpm &&
+         measurement_.ppm() <= Config::clockTolerancePpm;
 }
 
 float SampleClock::hz() const {
@@ -90,7 +93,10 @@ bool SampleClock::observeTimestamp(uint16_t timestamp, uint64_t localUs) {
                 (unsigned long long)completed.ticks,
                 (unsigned long long)completed.elapsedUs,
                 (unsigned long)completed.samples,
-                completed.ppm >= -100.0 && completed.ppm <= 100.0 ? 1 : 0);
+                completed.ppm >= -Config::clockTolerancePpm &&
+                        completed.ppm <= Config::clockTolerancePpm
+                    ? 1
+                    : 0);
   return true;
 }
 

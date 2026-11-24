@@ -17,6 +17,9 @@
 // sensor can be validated indoors; timestamps are then flagged untrusted.
 #define APP_REQUIRE_TIME_SYNC 1
 #endif
+#ifndef APP_CLOCK_ACCEPT_PPM
+#define APP_CLOCK_ACCEPT_PPM 100
+#endif
 #ifndef APP_BENCH_EPOCH_US
 // Pseudo epoch used only when APP_REQUIRE_TIME_SYNC=0 and GNSS has no fix.
 #define APP_BENCH_EPOCH_US 1767225600000000ULL  // 2026-01-01T00:00:00Z
@@ -29,6 +32,7 @@ constexpr float uplinkMHzFor(uint16_t id) {
   return 470.3f + float(id - 1001) * 0.2f;
 }
 constexpr uint32_t clockHz = 32000;
+constexpr float clockTolerancePpm = APP_CLOCK_ACCEPT_PPM;
 constexpr bool samplingRateAllowed(uint16_t rate) {
   return rate == 50 || rate == 100;
 }
