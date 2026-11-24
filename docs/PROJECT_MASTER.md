@@ -700,6 +700,7 @@ data/e870/capture_report.json
 | IIM42652 原厂驱动最小启动测试 | `eora_s3_400_iim42652_bringup` |
 | 其余正式组合 | `heltec_v32_iim42352_tx`、`heltec_v32_iim42652_tx`、`eora_s3_400_iim42352_tx` |
 | Si5351 正式环境 | `eora_s3_400_iim42652_si5351_tx`、`heltec_v32_iim42652_si5351_tx` |
+| Si5351 链路测试（250 ppm、射频开启） | `eora_s3_400_iim42652_si5351_link_test`、`heltec_v32_iim42652_si5351_link_test` |
 | Si5351 USB 测试 | `eora_s3_400_iim42652_si5351_usb_test`、`heltec_v32_iim42652_si5351_usb_test` |
 | 其余 USB 组合 | `heltec_v32_iim42352_usb_test`、`heltec_v32_iim42652_usb_test`、`eora_s3_400_iim42352_usb_test` |
 
