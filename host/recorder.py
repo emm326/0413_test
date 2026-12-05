@@ -3,16 +3,48 @@
 import csv
 import json
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
+
+UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+PPS_SAMPLE_HEADER = [
+    "raw_sample_index",
+    "logical_sample_index",
+    "raw_datetime",
+    "sync_datetime",
+    "ax",
+    "ay",
+    "az",
+]
+PPS_TIMESTAMP_FORMAT = "YYYY/M/D HH:MM:SS.ffff"
 
 
 class Recorder:
-    def __init__(self, root, mode="raw"):
+    def __init__(
+        self,
+        root,
+        mode="raw",
+        pps_output_root=None,
+        pps_capture_name="acceleration.csv",
+        pps_timezone="Asia/Hong_Kong",
+        pps_gap_policy="intersection",
+        pps_write_wide=False,
+    ):
         if mode not in ("raw", "pps"):
             raise ValueError("recorder mode must be raw or pps")
+        if pps_gap_policy not in ("intersection", "union"):
+            raise ValueError("pps_gap_policy must be intersection or union")
         self.root = Path(root)
         self.mode = mode
+        self.pps_output_root = (
+            Path(pps_output_root) if pps_output_root else self.root / "pps_aligned"
+        )
+        capture_name = Path(str(pps_capture_name or "acceleration.csv")).name
+        self.pps_capture_name = capture_name or "acceleration.csv"
+        self.pps_timezone_name = str(pps_timezone or "Asia/Hong_Kong")
+        self.pps_tz = self._make_timezone(pps_timezone)
+        self.pps_gap_policy = pps_gap_policy
+        self.pps_write_wide = bool(pps_write_wide)
         self.files = {}
         self.pps_files = {}
         self.seen = OrderedDict()
@@ -20,9 +52,27 @@ class Recorder:
         self.pending = {}
         self.expected = {}
         self.next_sample_index = {}
+        self.logical_ranges = {}
         self.runs = {}
         self.finalized_runs = set()
         self.pps_results = {}
+
+    @staticmethod
+    def _make_timezone(value):
+        if isinstance(value, tzinfo):
+            return value
+        name = str(value or "Asia/Hong_Kong")
+        # Hong Kong has no daylight saving time, so a fixed +08:00 rule is exact.
+        if name in ("Asia/Hong_Kong", "Hong_Kong", "HKT", "+08:00"):
+            return timezone(timedelta(hours=8), "Asia/Hong_Kong")
+        if name.upper() == "UTC":
+            return timezone.utc
+        try:
+            from zoneinfo import ZoneInfo
+
+            return ZoneInfo(name)
+        except Exception as exc:  # pragma: no cover - depends on host tz database
+            raise ValueError(f"无法加载时区{name}：{exc}") from exc
 
     def register_run(self, run, start_us, targets, rate):
         self.runs[int(run)] = {
@@ -91,9 +141,7 @@ class Recorder:
                 pps_file = pps_path.open("a", newline="", encoding="utf-8")
                 pps_writer = csv.writer(pps_file)
                 if pps_new:
-                    pps_writer.writerow(
-                        ["sample_index", "raw_datetime", "ax", "ay", "az"]
-                    )
+                    pps_writer.writerow(PPS_SAMPLE_HEADER)
                 self.pps_files[node_key] = (pps_file, pps_writer)
         sample_file, packet_file, samples, packets = self.files[node_key]
         received_utc = metadata.get("received_utc_us")
@@ -183,15 +231,51 @@ class Recorder:
         for _, text, ax, ay, az in cls._iter_samples(frame):
             writer.writerow([text, ax, ay, az])
 
+    @staticmethod
+    def _logical_index(start_us, rate, epoch_us):
+        """Nearest integer sample index on the shared PPS grid."""
+        numerator = (int(epoch_us) - int(start_us)) * int(rate)
+        quotient, remainder = divmod(numerator, 1_000_000)
+        if remainder * 2 >= 1_000_000:
+            quotient += 1
+        return quotient
+
     def _write_ordered_samples(self, key, frame, writer):
-        start = self.next_sample_index.setdefault(key, 0)
+        raw_start = self.next_sample_index.setdefault(key, 0)
         pps = self.pps_files.get(key)
         stats = self.stats[key]
-        for i, text, ax, ay, az in self._iter_samples(frame):
-            writer.writerow([text, ax, ay, az])
+        start_us = None
+        rate = int(frame.rate)
+        first_index = raw_start
+        ranges = None
+        if pps:
+            info = self.runs.get(frame.run, {})
+            start_us = info.get("start_us")
+            rate = int(info.get("rate") or frame.rate)
+            if start_us is not None:
+                first_index = self._logical_index(start_us, rate, frame.epoch_us)
+            ranges = self.logical_ranges.setdefault(key, [])
+        for i, raw_text, ax, ay, az in self._iter_samples(frame):
+            writer.writerow([raw_text, ax, ay, az])
             if pps:
-                pps[1].writerow([start + i, text, ax, ay, az])
-        self.next_sample_index[key] = start + frame.count
+                logical = first_index + i
+                last_end = ranges[-1][1] if ranges else None
+                if last_end is not None and logical <= last_end:
+                    stats["logical_duplicates"] = stats.get("logical_duplicates", 0) + 1
+                    continue
+                sync_text = (
+                    self._sync_text(start_us, rate, logical)
+                    if start_us is not None
+                    else raw_text
+                )
+                pps[1].writerow(
+                    [raw_start + i, logical, raw_text, sync_text, ax, ay, az]
+                )
+                if ranges and logical == ranges[-1][1] + 1:
+                    ranges[-1][1] = logical
+                else:
+                    ranges.append([logical, logical])
+        self.next_sample_index[key] = raw_start + frame.count
         stats["ordered_samples"] += frame.count
         stats["raw_first_utc_us"] = stats.get("raw_first_utc_us", frame.epoch_us)
         stats["raw_last_utc_us"] = frame.epoch_us + (frame.count - 1) * 1_000_000 // frame.rate
@@ -217,24 +301,177 @@ class Recorder:
         return result
 
     def _pps_folder(self, run):
+        """Intermediate folder: raw PPS index plus a manifest kept for compatibility."""
         return self.root / f"run_{run}" / "pps_sync"
+
+    def _pps_output_folder(self, run):
+        return self.pps_output_root / f"run_{run}"
 
     def _pps_source_path(self, node, run):
         return self.root / f"run_{run}" / f"sensor{node}" / "pps_samples.csv"
 
-    @staticmethod
-    def _sync_text(start_us, rate, index):
-        t = int(start_us) + int(index) * 1_000_000 // int(rate)
-        return datetime.fromtimestamp(t / 1_000_000, timezone.utc).isoformat(
-            timespec="microseconds"
+    def _sync_text(self, start_us, rate, index):
+        t_us = int(start_us) + int(index) * 1_000_000 // int(rate)
+        moment = (UTC_EPOCH + timedelta(microseconds=t_us)).astimezone(self.pps_tz)
+        rounded_us = (moment.microsecond + 50) // 100 * 100
+        if rounded_us >= 1_000_000:
+            moment = moment.replace(microsecond=0) + timedelta(seconds=1)
+            rounded_us = 0
+        return (
+            f"{moment.year}/{moment.month}/{moment.day} "
+            f"{moment:%H:%M:%S}.{rounded_us // 100:04d}"
         )
+
+    def _capture_date_text(self, start_us):
+        moment = (UTC_EPOCH + timedelta(microseconds=int(start_us))).astimezone(self.pps_tz)
+        return moment.strftime("%Y%m%d")
+
+    @staticmethod
+    def _intersect_ranges(range_lists):
+        if not range_lists:
+            return []
+        result = [list(item) for item in range_lists[0]]
+        for ranges in range_lists[1:]:
+            merged = []
+            i = j = 0
+            while i < len(result) and j < len(ranges):
+                first = max(result[i][0], ranges[j][0])
+                last = min(result[i][1], ranges[j][1])
+                if first <= last:
+                    merged.append([first, last])
+                if result[i][1] < ranges[j][1]:
+                    i += 1
+                else:
+                    j += 1
+            result = merged
+            if not result:
+                break
+        return result
+
+    @staticmethod
+    def _union_ranges(range_lists):
+        items = sorted(
+            [list(item) for ranges in range_lists for item in ranges],
+            key=lambda item: item[0],
+        )
+        result = []
+        for first, last in items:
+            if result and first <= result[-1][1] + 1:
+                result[-1][1] = max(result[-1][1], last)
+            else:
+                result.append([first, last])
+        return result
+
+    @staticmethod
+    def _subtract_ranges(base_ranges, present_ranges):
+        result = []
+        j = 0
+        for base_first, base_last in base_ranges:
+            cursor = base_first
+            while j < len(present_ranges) and present_ranges[j][1] < cursor:
+                j += 1
+            k = j
+            while k < len(present_ranges) and present_ranges[k][0] <= base_last:
+                first, last = present_ranges[k]
+                if first > cursor:
+                    result.append([cursor, min(first - 1, base_last)])
+                cursor = max(cursor, last + 1)
+                if cursor > base_last:
+                    break
+                k += 1
+            if cursor <= base_last:
+                result.append([cursor, base_last])
+        return result
+
+    @staticmethod
+    def _count_ranges(ranges):
+        return sum(last - first + 1 for first, last in ranges)
+
+    @staticmethod
+    def _iter_pps_rows(path):
+        with Path(path).open(newline="", encoding="utf-8") as stream:
+            reader = csv.DictReader(stream)
+            if reader.fieldnames != PPS_SAMPLE_HEADER:
+                raise ValueError("pps_samples.csv表头不符合当前版本")
+            for row in reader:
+                yield int(row["logical_sample_index"]), row
+
+    @classmethod
+    def _advance_to(cls, rows, target):
+        for index, row in rows:
+            if index >= target:
+                return index, row
+        return None
+
+    def _validate_pps_source(self, node, run, item):
+        ranges = []
+        count = 0
+        for index, _ in self._iter_pps_rows(self._pps_source_path(node, run)):
+            if ranges and index == ranges[-1][1] + 1:
+                ranges[-1][1] = index
+            elif ranges and index <= ranges[-1][1]:
+                raise ValueError(f"逻辑样本序号非递增：{ranges[-1][1]}->{index}")
+            else:
+                ranges.append([index, index])
+            count += 1
+        if ranges != item["logical_ranges"]:
+            raise ValueError("逻辑样本序号范围与记录不一致")
+        if count != item["sample_count"]:
+            raise ValueError(f"文件样本数{count}与记录{item['sample_count']}不一致")
+        return count
+
+    def _manifest_payload(
+        self,
+        run,
+        valid,
+        reasons,
+        warnings,
+        start_us,
+        rate,
+        nodes,
+        common_ranges,
+        output_ranges,
+        rows,
+    ):
+        return {
+            "mode": "pps",
+            "run": run,
+            "valid": bool(valid),
+            "reasons": list(reasons),
+            "warnings": list(warnings),
+            "start_utc_us": start_us,
+            "rate_hz": rate,
+            "time_axis_source": "pps_grid_start_plus_logical_index",
+            "timezone": self.pps_timezone_name,
+            "timestamp_format": PPS_TIMESTAMP_FORMAT,
+            "gap_policy": self.pps_gap_policy,
+            "physical_sample_sync": False,
+            "targets": [int(n) for n in nodes],
+            "common_first_index": common_ranges[0][0] if common_ranges else None,
+            "common_last_index": common_ranges[-1][1] if common_ranges else None,
+            "common_ranges": common_ranges,
+            "output_ranges": output_ranges,
+            "rows": rows,
+            "capture_name": self.pps_capture_name,
+            "output_root": str(self._pps_output_folder(run)),
+            "nodes": nodes,
+            "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+
+    def _write_manifest(self, run, payload):
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        for folder in (self._pps_folder(run), self._pps_output_folder(run)):
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "manifest.json").write_text(text, encoding="utf-8")
 
     def _finalize_pps(self, run, target_nodes, info, complete=True):
         folder = self._pps_folder(run)
         folder.mkdir(parents=True, exist_ok=True)
+        self._pps_output_folder(run).mkdir(parents=True, exist_ok=True)
         start_us = info.get("start_us")
         rate = info.get("rate")
         reasons = []
+        warnings = []
         if not complete:
             reasons.append("运行未正常结束")
         if not target_nodes:
@@ -247,16 +484,26 @@ class Recorder:
         for node in target_nodes:
             key = (node, run)
             stats = self.stats.get(key, {})
+            ranges = [list(item) for item in self.logical_ranges.get(key, [])]
             item = {
                 "packets": stats.get("packets", 0),
                 "samples": stats.get("samples", 0),
                 "ordered_packets": stats.get("ordered_packets", 0),
                 "ordered_samples": stats.get("ordered_samples", 0),
                 "duplicates": stats.get("duplicates", 0),
+                "logical_duplicates": stats.get("logical_duplicates", 0),
                 "unresolved_packet_gaps": stats.get("unresolved_packet_gaps", 0),
                 "late_samples": stats.get("late_samples", 0),
                 "raw_first_utc_us": stats.get("raw_first_utc_us"),
                 "raw_last_utc_us": stats.get("raw_last_utc_us"),
+                "logical_ranges": ranges,
+                "sample_count": self._count_ranges(ranges),
+                "first_index": ranges[0][0] if ranges else None,
+                "last_index": ranges[-1][1] if ranges else None,
+                "logical_index_gaps": sum(
+                    max(0, ranges[i][0] - ranges[i - 1][1] - 1)
+                    for i in range(1, len(ranges))
+                ),
             }
             if start_us and item["raw_first_utc_us"] is not None:
                 item["raw_start_offset_us"] = item["raw_first_utc_us"] - start_us
@@ -266,166 +513,166 @@ class Recorder:
                 item["raw_span_us"] = item["raw_last_utc_us"] - item["raw_first_utc_us"]
             if not item["packets"]:
                 reasons.append(f"节点{node}未收到数据")
+            if item["logical_duplicates"]:
+                warnings.append(f"节点{node}逻辑序号重复{item['logical_duplicates']}个")
             if item["unresolved_packet_gaps"]:
-                reasons.append(f"节点{node}有未补齐包缺口{item['unresolved_packet_gaps']}")
+                warnings.append(
+                    f"节点{node}有未补齐包缺口{item['unresolved_packet_gaps']}，对应时间空档已保留"
+                )
             if item["late_samples"]:
-                reasons.append(f"节点{node}有迟到样本{item['late_samples']}")
-            if not item["ordered_samples"]:
+                warnings.append(f"节点{node}有迟到样本{item['late_samples']}，未纳入对齐时间轴")
+            if not item["sample_count"]:
                 reasons.append(f"节点{node}没有可对齐样本")
             source = self._pps_source_path(node, run)
             item["source_exists"] = source.is_file()
             if not source.is_file():
                 reasons.append(f"节点{node}缺少pps_samples.csv")
-            item["first_index"] = 0 if item["ordered_samples"] else None
-            item["last_index"] = item["ordered_samples"] - 1 if item["ordered_samples"] else None
             nodes[str(node)] = item
-        common_first = max(
+        overall_first = min(
             (item["first_index"] for item in nodes.values() if item["first_index"] is not None),
             default=None,
         )
-        common_last = min(
+        overall_last = max(
             (item["last_index"] for item in nodes.values() if item["last_index"] is not None),
             default=None,
         )
-        if common_first is None or common_last is None or common_last < common_first:
-            reasons.append("没有公共样本区间")
-        common_rows = common_last - common_first + 1 if common_last is not None and common_first is not None and common_last >= common_first else 0
-        if reasons:
-            result = {
-                "mode": "pps",
-                "run": run,
-                "valid": False,
-                "reasons": reasons,
-                "start_utc_us": start_us,
-                "rate_hz": rate,
-                "time_axis_source": "scheduled_start_plus_sample_index",
-                "physical_sample_sync": False,
-                "targets": list(target_nodes),
-                "common_first_index": common_first,
-                "common_last_index": common_last,
-                "rows": 0,
-                "nodes": nodes,
-                "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            }
-            (folder / "manifest.json").write_text(
-                json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            return result
-        # Validate the indexed source files before creating aligned outputs.
-        for node in target_nodes:
-            item = nodes[str(node)]
-            source = self._pps_source_path(node, run)
-            expected = common_first
-            count = 0
-            try:
-                with source.open(newline="", encoding="utf-8") as stream:
-                    reader = csv.DictReader(stream)
-                    for row in reader:
-                        index = int(row["sample_index"])
-                        if index < common_first:
-                            continue
-                        if index > common_last:
-                            break
-                        if index != expected:
-                            reasons.append(f"节点{node}同步样本序号不连续：期望{expected}，实际{index}")
-                            break
-                        expected += 1
-                        count += 1
-            except (OSError, ValueError, KeyError) as exc:
-                reasons.append(f"节点{node}同步源文件无效：{exc}")
-            item["source_rows"] = count
-            if not reasons and count != common_rows:
-                reasons.append(f"节点{node}公共区间行数为{count}，期望{common_rows}")
-        if reasons:
-            result = {
-                "mode": "pps",
-                "run": run,
-                "valid": False,
-                "reasons": reasons,
-                "start_utc_us": start_us,
-                "rate_hz": rate,
-                "time_axis_source": "scheduled_start_plus_sample_index",
-                "physical_sample_sync": False,
-                "targets": list(target_nodes),
-                "common_first_index": common_first,
-                "common_last_index": common_last,
-                "rows": 0,
-                "nodes": nodes,
-                "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            }
-            (folder / "manifest.json").write_text(
-                json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            return result
-        self._write_aligned_outputs(run, target_nodes, nodes, common_first, common_last, start_us, rate)
-        result = {
-            "mode": "pps",
-            "run": run,
-            "valid": True,
-            "reasons": [],
-            "start_utc_us": start_us,
-            "rate_hz": rate,
-            "time_axis_source": "scheduled_start_plus_sample_index",
-            "physical_sample_sync": False,
-            "targets": list(target_nodes),
-            "common_first_index": common_first,
-            "common_last_index": common_last,
-            "rows": common_rows,
-            "nodes": nodes,
-            "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        }
-        (folder / "manifest.json").write_text(
-            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+        if overall_first is not None and overall_last is not None:
+            for item in nodes.values():
+                item["missing_ranges"] = self._subtract_ranges(
+                    [[overall_first, overall_last]], item["logical_ranges"]
+                )
+        common_ranges = self._intersect_ranges(
+            [item["logical_ranges"] for item in nodes.values() if item["logical_ranges"]]
         )
-        return result
+        if not common_ranges:
+            reasons.append("没有公共样本序号")
+        if self.pps_gap_policy == "intersection":
+            output_ranges = common_ranges
+        else:
+            output_ranges = self._union_ranges(
+                [item["logical_ranges"] for item in nodes.values()]
+            )
+        rows = self._count_ranges(output_ranges) if not reasons else 0
+        if not reasons:
+            for node in target_nodes:
+                item = nodes[str(node)]
+                try:
+                    item["source_rows"] = self._validate_pps_source(node, run, item)
+                except (OSError, ValueError, KeyError) as exc:
+                    reasons.append(f"节点{node}同步源文件无效：{exc}")
+        if reasons:
+            payload = self._manifest_payload(
+                run, False, reasons, warnings, start_us, rate, nodes, common_ranges, [], 0
+            )
+            self._write_manifest(run, payload)
+            return payload
+        try:
+            self._write_aligned_outputs(
+                run, target_nodes, nodes, output_ranges, start_us, rate
+            )
+        except (OSError, ValueError) as exc:
+            reasons.append(f"对齐文件生成失败：{exc}")
+            payload = self._manifest_payload(
+                run, False, reasons, warnings, start_us, rate, nodes, common_ranges, [], 0
+            )
+            self._write_manifest(run, payload)
+            return payload
+        payload = self._manifest_payload(
+            run,
+            True,
+            reasons,
+            warnings,
+            start_us,
+            rate,
+            nodes,
+            common_ranges,
+            output_ranges,
+            rows,
+        )
+        payload["wide_file"] = (
+            str(self._pps_output_folder(run) / "aligned_acceleration.csv")
+            if self.pps_write_wide
+            else None
+        )
+        self._write_manifest(run, payload)
+        return payload
 
-    def _write_aligned_outputs(self, run, target_nodes, nodes, common_first, common_last, start_us, rate):
-        folder = self._pps_folder(run)
-        for node in target_nodes:
-            source = self._pps_source_path(node, run)
-            output = folder / f"sensor{node}" / "acceleration.csv"
-            output.parent.mkdir(parents=True, exist_ok=True)
-            with source.open(newline="", encoding="utf-8") as stream, output.open(
-                "w", newline="", encoding="utf-8"
-            ) as target:
-                reader = csv.DictReader(stream)
-                writer = csv.writer(target)
-                writer.writerow(["datetime", "ax", "ay", "az"])
-                for row in reader:
-                    index = int(row["sample_index"])
-                    if index < common_first:
-                        continue
-                    if index > common_last:
-                        break
-                    writer.writerow(
-                        [
-                            self._sync_text(start_us, rate, index),
-                            row["ax"],
-                            row["ay"],
-                            row["az"],
-                        ]
-                    )
-        aligned = folder / "aligned_acceleration.csv"
-        sources = []
+    def _write_aligned_outputs(self, run, target_nodes, nodes, output_ranges, start_us, rate):
+        folder = self._pps_output_folder(run)
+        date_text = self._capture_date_text(start_us)
+        states = {}
         try:
             for node in target_nodes:
-                path = folder / f"sensor{node}" / "acceleration.csv"
+                source = self._pps_source_path(node, run)
+                output = folder / f"sensor{node}" / date_text / self.pps_capture_name
+                output.parent.mkdir(parents=True, exist_ok=True)
+                target = output.open("w", newline="", encoding="utf-8")
+                writer = csv.writer(target)
+                writer.writerow(["datetime", "ax", "ay", "az"])
+                rows = self._iter_pps_rows(source)
+                current = self._advance_to(rows, output_ranges[0][0]) if output_ranges else None
+                states[node] = {
+                    "target": target,
+                    "writer": writer,
+                    "rows": rows,
+                    "current": current,
+                }
+                nodes[str(node)]["output_file"] = str(output)
+            for first, last in output_ranges:
+                for index in range(first, last + 1):
+                    stamp = self._sync_text(start_us, rate, index)
+                    for node in target_nodes:
+                        state = states[node]
+                        current = state["current"]
+                        while current is not None and current[0] < index:
+                            current = next(state["rows"], None)
+                            state["current"] = current
+                        if current is not None and current[0] == index:
+                            writer = state["writer"]
+                            writer.writerow(
+                                [stamp, current[1]["ax"], current[1]["ay"], current[1]["az"]]
+                            )
+                            state["current"] = next(state["rows"], None)
+                        elif self.pps_gap_policy == "union":
+                            state["writer"].writerow([stamp, "", "", ""])
+                        else:
+                            raise ValueError(
+                                f"节点{node}缺少公共逻辑序号{index}，无法生成对齐文件"
+                            )
+            for node in target_nodes:
+                nodes[str(node)]["output_rows"] = self._count_ranges(output_ranges)
+        finally:
+            for state in states.values():
+                state["target"].close()
+                state["rows"].close()
+        if self.pps_write_wide:
+            self._write_wide_output(folder, target_nodes, date_text)
+
+    def _write_wide_output(self, folder, target_nodes, date_text):
+        aligned = folder / "aligned_acceleration.csv"
+        streams = []
+        try:
+            for node in target_nodes:
+                path = folder / f"sensor{node}" / date_text / self.pps_capture_name
                 stream = path.open(newline="", encoding="utf-8")
-                sources.append((node, stream, csv.DictReader(stream)))
+                streams.append((node, stream, csv.DictReader(stream)))
             with aligned.open("w", newline="", encoding="utf-8") as target:
                 writer = csv.writer(target)
                 header = ["datetime"]
                 for node in target_nodes:
-                    header.extend([f"sensor{node}_ax", f"sensor{node}_ay", f"sensor{node}_az"])
+                    header.extend(
+                        [f"sensor{node}_ax", f"sensor{node}_ay", f"sensor{node}_az"]
+                    )
                 writer.writerow(header)
-                for offset in range(common_last - common_first + 1):
-                    row = [self._sync_text(start_us, rate, common_first + offset)]
-                    for node, _, reader in sources:
-                        item = next(reader)
-                        row.extend([item["ax"], item["ay"], item["az"]])
+                for item in streams[0][2]:
+                    row = [item["datetime"]]
+                    row.extend([item["ax"], item["ay"], item["az"]])
+                    for _, _, reader in streams[1:]:
+                        other = next(reader)
+                        row.extend([other["ax"], other["ay"], other["az"]])
                     writer.writerow(row)
         finally:
-            for _, stream, _ in sources:
+            for _, stream, _ in streams:
                 stream.close()
 
     def close(self):

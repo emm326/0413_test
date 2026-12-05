@@ -20,8 +20,35 @@ def main():
         "--sync-mode", choices=("raw", "pps"), default="raw",
         help="raw=原始节点时间；pps=PPS同步时间轴",
     )
+    parser.add_argument(
+        "--pps-output-root", default="",
+        help="PPS对齐文件根目录；留空时为输出目录下的pps_aligned",
+    )
+    parser.add_argument(
+        "--pps-capture-name", default="acceleration.csv",
+        help="PPS单传感器文件名，默认acceleration.csv",
+    )
+    parser.add_argument(
+        "--pps-timezone", default="Asia/Hong_Kong",
+        help="PPS时间戳时区，默认Asia/Hong_Kong",
+    )
+    parser.add_argument(
+        "--pps-gap-policy", choices=("intersection", "union"), default="intersection",
+        help="缺样时取所有传感器共同序号，或保留全部序号并留空缺失字段",
+    )
+    parser.add_argument(
+        "--pps-wide", action="store_true",
+        help="除每个传感器单独文件外，再生成aligned_acceleration.csv宽表",
+    )
     args = parser.parse_args()
     nodes = [int(n.strip()) for n in args.nodes.split(",")]
+    pps_options = {
+        "pps_output_root": args.pps_output_root or None,
+        "pps_capture_name": args.pps_capture_name,
+        "pps_timezone": args.pps_timezone,
+        "pps_gap_policy": args.pps_gap_policy,
+        "pps_write_wide": args.pps_wide,
+    }
     try:
         tx_range_verified = verify_gateway_file(args.gateway_config)
     except (OSError, ValueError) as exc:
@@ -41,6 +68,7 @@ def main():
             lambda kind, p: print(kind, p, flush=True),
             tx_range_verified=tx_range_verified,
             sync_mode=args.sync_mode,
+            pps_options=pps_options,
         )
         server.start()
         try:
@@ -63,6 +91,7 @@ def main():
             nodes,
             tx_range_verified=tx_range_verified,
             gateway_config=args.gateway_config,
+            pps_options=pps_options,
         )
         root.mainloop()
 

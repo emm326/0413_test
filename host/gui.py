@@ -20,7 +20,7 @@ ACTIONS = {"discover": "查询节点", "start": "预约开始", "stop": "停止�
 
 class App:
     def __init__(self, root, bind="0.0.0.0", port=1700, output="data/e870", nodes=tuple(range(1001,1009)),
-                 tx_range_verified=False, gateway_config="gateway/state/active.local.json"):
+                 tx_range_verified=False, gateway_config="gateway/state/active.local.json", pps_options=None):
         self.root = root
         self.events = queue.Queue()
         self.server = None
@@ -31,6 +31,7 @@ class App:
         self.close_deadline = None
         self.tx_range_verified = tx_range_verified
         self.gateway_config = gateway_config
+        self.pps_options = pps_options or {}
         self.history = deque(maxlen=3000)
         self.command_rows = {}
         self.last_stats = {}
@@ -276,7 +277,7 @@ class App:
             targets=[int(x.strip()) for x in self.ids.get().split(",")]
             allowed=verify_gateway_file(self.gateway_config)
             sync_mode="pps" if self.sync_mode.get()=="PPS同步" else "raw"
-            server=GatewayServer(self.bind.get(),int(self.port.get()),self.output.get(),targets,lambda k,v:self.events.put((k,v)),tx_range_verified=allowed,sync_mode=sync_mode)
+            server=GatewayServer(self.bind.get(),int(self.port.get()),self.output.get(),targets,lambda k,v:self.events.put((k,v)),tx_range_verified=allowed,sync_mode=sync_mode,pps_options=self.pps_options)
             if Path(self.gateway_config).is_file():
                 from .configure_gateway import strip_comments
                 config=json.loads(strip_comments(Path(self.gateway_config).read_text(encoding="utf-8")))
@@ -300,10 +301,11 @@ class App:
 
     def start_capture(self):
         try:
-            if self.rate.get()!="50":raise ValueError("100Hz需完成50Hz验收后再启用，本阶段仅50Hz")
+            rate=int(self.rate.get())
+            if rate not in (50,100):raise ValueError("采样频率只允许50或100 Hz")
             duration=int(self.duration.get())
             if duration<0:raise ValueError("时长不能为负数")
-            self.command("start",nodes=[int(x) for x in self.ids.get().split(",")],rate=50,sf=6,range_g=int(self.range.get()),duration=duration)
+            self.command("start",nodes=[int(x) for x in self.ids.get().split(",")],rate=rate,sf=6 if rate==50 else 5,range_g=int(self.range.get()),duration=duration)
         except ValueError as exc:messagebox.showerror("参数检查",str(exc))
 
     def select_nodes(self,_=None):
@@ -379,7 +381,6 @@ class App:
                 targets=[int(x) for x in self.ids.get().split(",")];reasons=self.server.readiness(targets)
                 if any(n not in self.server.nodes for n in targets):reasons.append("目标列表改变后请断开并重新启动接收服务")
             except ValueError:reasons=["目标节点格式错误"]
-            if self.rate.get()!="50":reasons.append("本阶段100Hz尚未解锁")
             self.start_reason.set("；".join(reasons) if reasons else "目标节点就绪，可预约开始。")
             self.start_button.configure(state="disabled" if reasons else "normal")
             # Refresh online indicators even when an offline node sends no events.

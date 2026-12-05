@@ -1,4 +1,5 @@
 import base64
+import re
 import binascii
 import csv
 import json
@@ -7,6 +8,7 @@ import struct
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 from host.wire import *
@@ -113,14 +115,16 @@ class RecorderTests(unittest.TestCase):
             self.assertEqual(rec.stats[(1001, 12)]["unresolved_packet_gaps"], 2)
 
     @staticmethod
-    def pps_frame(node, run, seq, count=25, rate=50, start_us=1_800_000_000_000_000):
+    def pps_frame(node, run, seq, count=25, rate=50, start_us=1_800_000_000_000_000, first_index=None):
+        if first_index is None:
+            first_index = seq * 25
         return Frame(
             DATA,
             node,
             flags=3,
             run=run,
             sequence=seq,
-            epoch_us=start_us + seq * 25 * 1_000_000 // rate,
+            epoch_us=start_us + first_index * 1_000_000 // rate,
             rate=rate,
             count=count,
             range_g=4,
@@ -130,7 +134,7 @@ class RecorderTests(unittest.TestCase):
     def test_pps_sync_uses_common_overlap_and_matching_timestamps(self):
         start_us = 1_800_000_000_000_000
         with tempfile.TemporaryDirectory() as tmp:
-            rec = Recorder(tmp, mode="pps")
+            rec = Recorder(tmp, mode="pps", pps_write_wide=True)
             rec.register_run(12, start_us, (1001, 1002), 50)
             for seq in range(119):
                 rec.record(self.pps_frame(1001, 12, seq, 20 if seq == 118 else 25), {})
@@ -141,8 +145,10 @@ class RecorderTests(unittest.TestCase):
             self.assertTrue(result["valid"], result["reasons"])
             self.assertFalse(result["physical_sample_sync"])
             self.assertEqual(
-                result["time_axis_source"], "scheduled_start_plus_sample_index"
+                result["time_axis_source"], "pps_grid_start_plus_logical_index"
             )
+            self.assertEqual(result["timezone"], "Asia/Hong_Kong")
+            self.assertEqual(result["gap_policy"], "intersection")
             self.assertEqual(result["nodes"]["1001"]["raw_start_offset_us"], 0)
             self.assertEqual(result["nodes"]["1002"]["raw_start_offset_us"], 0)
             self.assertEqual(result["rows"], 2970)
@@ -150,17 +156,37 @@ class RecorderTests(unittest.TestCase):
             self.assertEqual(result["common_last_index"], 2969)
             stamped = {}
             for node in (1001, 1002):
-                path = Path(tmp) / "run_12" / "pps_sync" / f"sensor{node}" / "acceleration.csv"
+                path = (
+                    Path(tmp) / "pps_aligned" / "run_12" / f"sensor{node}"
+                    / "20270115" / "acceleration.csv"
+                )
                 with path.open(encoding="utf-8") as stream:
                     rows = list(csv.DictReader(stream))
                 self.assertEqual(len(rows), 2970)
                 stamped[node] = [row["datetime"] for row in rows]
                 raw = Path(tmp) / "run_12" / f"sensor{node}" / "acceleration.csv"
                 with raw.open(encoding="utf-8") as stream:
-                    self.assertEqual(len(list(csv.DictReader(stream))), 3018 if node == 1002 else 2970)
+                    self.assertEqual(
+                        len(list(csv.DictReader(stream))), 3018 if node == 1002 else 2970
+                    )
             self.assertEqual(stamped[1001], stamped[1002])
-            self.assertEqual(stamped[1001][0], "2027-01-15T08:00:00.000000+00:00")
-            aligned = Path(tmp) / "run_12" / "pps_sync" / "aligned_acceleration.csv"
+            self.assertEqual(stamped[1001][0], "2027/1/15 16:00:00.0000")
+            self.assertRegex(
+                stamped[1001][0],
+                r"^\d{4}/\d{1,2}/\d{1,2} \d{2}:\d{2}:\d{2}\.\d{4}$",
+            )
+            first = datetime.strptime(stamped[1001][0], "%Y/%m/%d %H:%M:%S.%f")
+            second = datetime.strptime(stamped[1001][1], "%Y/%m/%d %H:%M:%S.%f")
+            self.assertEqual((second - first).total_seconds(), 0.02)
+            manifest = json.loads(
+                (Path(tmp) / "pps_aligned" / "run_12" / "manifest.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertTrue(manifest["valid"])
+            self.assertEqual(manifest["rate_hz"], 50)
+            self.assertEqual(manifest["timestamp_format"], "YYYY/M/D HH:MM:SS.ffff")
+            aligned = Path(tmp) / "pps_aligned" / "run_12" / "aligned_acceleration.csv"
             with aligned.open(encoding="utf-8") as stream:
                 aligned_rows = list(csv.DictReader(stream))
             self.assertEqual(len(aligned_rows), 2970)
@@ -170,23 +196,94 @@ class RecorderTests(unittest.TestCase):
                  "sensor1002_ax", "sensor1002_ay", "sensor1002_az"],
             )
 
-    def test_pps_sync_rejects_unresolved_packet_gap(self):
+    def test_pps_sync_100hz_uses_ten_millisecond_grid(self):
+        start_us = 1_800_000_000_000_000
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = Recorder(tmp, mode="pps")
+            rec.register_run(21, start_us, (1001, 1002), 100)
+            for node in (1001, 1002):
+                for seq in range(10):
+                    rec.record(
+                        self.pps_frame(
+                            node, 21, seq, count=50, rate=100, first_index=seq * 50
+                        ),
+                        {},
+                    )
+            result = rec.finalize_run(21, (1001, 1002))
+            rec.close()
+            self.assertTrue(result["valid"], result["reasons"])
+            self.assertEqual(result["rows"], 500)
+            self.assertEqual(result["common_first_index"], 0)
+            self.assertEqual(result["common_last_index"], 499)
+            stamps = {}
+            for node in (1001, 1002):
+                path = (
+                    Path(tmp) / "pps_aligned" / "run_21" / f"sensor{node}"
+                    / "20270115" / "acceleration.csv"
+                )
+                with path.open(encoding="utf-8") as stream:
+                    stamps[node] = [row["datetime"] for row in csv.DictReader(stream)]
+            self.assertEqual(stamps[1001], stamps[1002])
+            first = datetime.strptime(stamps[1001][0], "%Y/%m/%d %H:%M:%S.%f")
+            second = datetime.strptime(stamps[1001][1], "%Y/%m/%d %H:%M:%S.%f")
+            self.assertEqual((second - first).total_seconds(), 0.01)
+
+    def test_pps_sync_preserves_gap_and_stays_valid(self):
         start_us = 1_800_000_000_000_000
         with tempfile.TemporaryDirectory() as tmp:
             rec = Recorder(tmp, mode="pps")
             rec.register_run(13, start_us, (1001, 1002), 50)
             for seq in (0, 2):
-                rec.record(self.pps_frame(1001, 13, seq, count=1), {})
-            for seq in (0, 1):
-                rec.record(self.pps_frame(1002, 13, seq, count=1), {})
+                rec.record(
+                    self.pps_frame(1001, 13, seq, count=1, first_index=seq), {}
+                )
+            for seq in (0, 1, 2):
+                rec.record(
+                    self.pps_frame(1002, 13, seq, count=1, first_index=seq), {}
+                )
             result = rec.finalize_run(13, (1001, 1002))
             rec.close()
-            self.assertFalse(result["valid"])
-            self.assertTrue(any("1001" in reason and "缺口1" in reason for reason in result["reasons"]))
-            self.assertFalse(
-                (Path(tmp) / "run_13" / "pps_sync" / "aligned_acceleration.csv").exists()
+            self.assertTrue(result["valid"], result["reasons"])
+            self.assertEqual(result["rows"], 2)
+            self.assertEqual(result["common_ranges"], [[0, 0], [2, 2]])
+            self.assertTrue(
+                any("1001" in item and "缺口" in item for item in result["warnings"])
+            )
+            self.assertEqual(result["nodes"]["1001"]["unresolved_packet_gaps"], 1)
+            rows = []
+            for node in (1001, 1002):
+                path = (
+                    Path(tmp) / "pps_aligned" / "run_13" / f"sensor{node}"
+                    / "20270115" / "acceleration.csv"
+                )
+                with path.open(encoding="utf-8") as stream:
+                    rows.append([row["datetime"] for row in csv.DictReader(stream)])
+            self.assertEqual(rows[0], rows[1])
+            self.assertEqual(
+                rows[0], ["2027/1/15 16:00:00.0000", "2027/1/15 16:00:00.0400"]
             )
 
+    def test_pps_union_policy_keeps_all_indices_with_blank_fields(self):
+        start_us = 1_800_000_000_000_000
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = Recorder(tmp, mode="pps", pps_gap_policy="union")
+            rec.register_run(14, start_us, (1001, 1002), 50)
+            rec.record(self.pps_frame(1001, 14, 0, count=1, first_index=0), {})
+            rec.record(self.pps_frame(1001, 14, 1, count=1, first_index=1), {})
+            rec.record(self.pps_frame(1002, 14, 0, count=1, first_index=0), {})
+            result = rec.finalize_run(14, (1001, 1002))
+            rec.close()
+            self.assertTrue(result["valid"], result["reasons"])
+            self.assertEqual(result["rows"], 2)
+            path = (
+                Path(tmp) / "pps_aligned" / "run_14" / "sensor1002"
+                / "20270115" / "acceleration.csv"
+            )
+            with path.open(encoding="utf-8") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["ax"], "0.0")
+            self.assertEqual(rows[1]["ax"], "")
 
 class GatewayTests(unittest.TestCase):
     def setUp(self):

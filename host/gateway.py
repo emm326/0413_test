@@ -87,6 +87,7 @@ class GatewayServer:
         emit=None,
         tx_range_verified=False,
         sync_mode="raw",
+        pps_options=None,
     ):
         if sync_mode not in ("raw", "pps"):
             raise ValueError("sync_mode must be raw or pps")
@@ -101,7 +102,7 @@ class GatewayServer:
             raise ValueError("use unique node ids 1001..1008")
         self.nodes = {n: Node(n, channel=NODE_FREQUENCIES[n]) for n in self.targets}
         self.emit = emit or (lambda kind, payload: None)
-        self.recorder = Recorder(output, mode=sync_mode)
+        self.recorder = Recorder(output, mode=sync_mode, **(pps_options or {}))
         self.requests = queue.Queue()
         self.stop_event = threading.Event()
         self.socket = None
@@ -415,7 +416,9 @@ class GatewayServer:
         pps_result = self.recorder.finalize_run(finished_run, self.active_targets)
         if self.sync_mode == "pps":
             if pps_result.get("valid"):
-                self.emit("log", f"run={finished_run} PPS同步文件已生成，公共{pps_result.get('rows',0)}行")
+                warnings = pps_result.get("warnings") or []
+                suffix = f"；提示：{'；'.join(warnings)}" if warnings else ""
+                self.emit("log", f"run={finished_run} PPS同步文件已生成，输出{pps_result.get('rows',0)}行，物理采样同步=false{suffix}")
             else:
                 self.emit("log", f"run={finished_run} PPS同步未生成：{'；'.join(pps_result.get('reasons',[]))}")
         for n in self.active_targets:

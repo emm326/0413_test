@@ -639,14 +639,14 @@ START 和 STOP 也遵守控制窗口。主机必须收齐全部目标节点的�
 data/e870/run_<run>/sensor<node>/acceleration.csv
 data/e870/run_<run>/sensor<node>/packets.csv
 data/e870/run_<run>/sensor<node>/pps_samples.csv
-data/e870/run_<run>/pps_sync/sensor<node>/acceleration.csv
-data/e870/run_<run>/pps_sync/aligned_acceleration.csv
+data/e870/pps_aligned/run_<run>/sensor<node>/<YYYYMMDD>/acceleration.csv
+data/e870/pps_aligned/run_<run>/aligned_acceleration.csv
+data/e870/pps_aligned/run_<run>/manifest.json
 data/e870/run_<run>/pps_sync/manifest.json
 data/e870/capture_report.json
 ```
 
-`pps_samples.csv`、`pps_sync/sensor<node>/acceleration.csv`、`pps_sync/aligned_acceleration.csv` 和 `pps_sync/manifest.json` 只在 PPS 同步模式生成。原始 `acceleration.csv` 和 `packets.csv` 在两种模式下都保存。
-
+`pps_samples.csv`、`pps_aligned/`、`run_<run>/pps_sync/manifest.json` 和可选宽表只在 PPS 同步模式生成。原始 `acceleration.csv` 和 `packets.csv` 在两种模式下都保存。`pps_samples.csv` 表头为 `raw_sample_index,logical_sample_index,raw_datetime,sync_datetime,ax,ay,az`，同时保留原始序号、逻辑序号、原始时间和对齐时间。宽表默认不生成；需要时加 `--pps-wide`。
 质量报告包含：
 
 - 包到达率
@@ -694,7 +694,7 @@ data/e870/capture_report.json
 6. 确认两台节点的 `STATUS` 都有 `gps=1`、`pps=1`、`time=1`、`healthy=1`，且 `clock_ok=1`。节点 1004 当前使用内部时钟，`clock_hz=0` 是已知状态。
 7. 点击“预约开始采集”。上位机广播 START，并等待 1003 和 1004 都返回 CONFIRM。缺少任一确认时，上位机会取消启动。
 8. 运行期间查看两行的包数、队列、RSSI 和 SNR。停止后等待两台节点都回到“待机”且 `queue=0`。
-9. 核对输出：`data/e870/run_<run>/sensor1003/` 与 `sensor1004/` 下的 `acceleration.csv`、`packets.csv`，以及 `data/e870/capture_report.json`。PPS同步模式还要核对 `data/e870/run_<run>/pps_sync/manifest.json`。
+9. 核对输出：`data/e870/run_<run>/sensor1003/` 与 `sensor1004/` 下的 `acceleration.csv`、`packets.csv`，以及 `data/e870/capture_report.json`。PPS同步模式还要核对 `data/e870/pps_aligned/run_<run>/manifest.json` 和 `sensor<node>/<YYYYMMDD>/` 下的独立CSV。
 
 本阶段已经通过“两台设备都能通过网关收到数据”。2026-11-21 的 run 607279163 完成 60 秒双节点接收，详见 12.6。两台节点当前都用内部时钟：1003 的时间轴偏慢，1004 的时间轴偏快。两者的时间轴方向相反，不能把双节点数据判为跨节点时间同步合格。
 
@@ -709,20 +709,23 @@ data/e870/capture_report.json
 “PPS同步”是上位机的接收保存模式，与“原始节点时间”模式并列。节点固件不修改，也不需要重新烧录。
 
 - 共同零点：使用本次运行START报文中的预约UTC整秒时刻 `run_start_us`。
-- 样本序号：网关按节点、运行编号和包序号排序去重，再按每包 `count` 累加样本数。
-- 样本时间：`run_start_us + sample_index × 1_000_000 ÷ rate`。
-- 公共区间：运行结束后，在所有目标节点中取首样本序号最大值和末样本序号最小值，只输出公共区间。
-- 有效性：包序号必须连续，不能有未补齐缺口、迟到样本或缺失节点。否则 `manifest.json` 写入 `valid=false`，不生成对齐宽表。
+- 逻辑样本序号：`logical_index = round((frame.epoch_us - run_start_us) × rate ÷ 1_000_000) + i`。`i` 是包内样本下标，`rate` 只允许 50 或 100。
+- 同步时间：`run_start_us + logical_index × 1_000_000 ÷ rate`。50 Hz 相邻间隔为 20 ms，100 Hz 相邻间隔为 10 ms。
+- 时间格式：本地时区 `Asia/Hong_Kong`，格式为 `YYYY/M/D HH:MM:SS.ffff`，固定 4 位小数，即 0.1 ms 精度。不使用 UTC ISO 格式和时区后缀。
+- 缺样处理：丢包后逻辑序号出现缺口，时间轴保留该空档，不补零、不压缩。默认策略 `intersection` 只输出所有目标节点都存在的公共逻辑序号，因此每个传感器文件行数相同、时间戳逐行相同。
+- 可选策略：`--pps-gap-policy union` 输出全部逻辑序号；某个传感器缺少该序号时，对应 `ax,ay,az` 留空。
+- 有效性：仅当运行未正常结束、目标节点缺少数据、没有公共序号或源文件损坏时写入 `valid=false`。未补齐包缺口、迟到样本和逻辑序号重复写入 `warnings`，不阻止生成对齐文件。
 - 原始文件：`acceleration.csv` 和 `packets.csv` 始终按原始节点时间保存，不覆盖、不替换。
-- 对齐文件：`pps_sync/sensor<node>/acceleration.csv` 和 `pps_sync/aligned_acceleration.csv` 只包含公共区间的原始加速度值，不插值、不补点。
-- 结果标记：`manifest.json` 写入 `time_axis_source=scheduled_start_plus_sample_index` 和 `physical_sample_sync=false`，并记录各节点原始首末时间相对预约起点的偏移。
-- 命令行：`python -m host --headless --sync-mode pps`。默认值为 `raw`。
+- 对齐文件：每个传感器单独写入 `pps_aligned/run_<run>/sensor<node>/<YYYYMMDD>/<capture_name>.csv`，列固定为 `datetime,ax,ay,az`。加速度值不插值、不补点。
+- 结果标记：`manifest.json` 写入 `time_axis_source=pps_grid_start_plus_logical_index`、`physical_sample_sync=false`、采样频率、时区、缺样策略、公共序号范围、各节点逻辑序号范围、缺口范围和警告。
+- 命令行：`python -m host --headless --sync-mode pps`。默认值为 `raw`。PPS 相关参数为 `--pps-output-root`、`--pps-capture-name`、`--pps-timezone`、`--pps-gap-policy` 和 `--pps-wide`。
+- 界面：采样率可选 50 Hz 或 100 Hz；50 Hz 自动使用 SF6，100 Hz 自动使用 SF5。100 Hz 的 LoRa 和网关端到端验收仍未完成。
 
 限制：
 
 - 该模式统一的是输出时间标签，不改变传感器真实采样时刻。
 - 传感器内部时钟的漂移仍然存在；两台节点在当前1003/1004数据中的原始时间跨度不同。
-- 如果要真正提高物理同步精度，需要让传感器使用稳定外部时钟或统一触发。项目已增加 Si5351 32.000 kHz 外部时钟固件和六个运行环境；EoRa 已完成台架采样，Heltec 仍在排查 I2C 连接。正式验收前仍需用 GNSS/PPS 或频率计确认频率、复核 PPS 相位和跨节点同步。
+- 如果要真正提高物理同步精度，需要让传感器使用稳定外部时钟或统一触发。项目已增加 Si5351 32.000 kHz 外部时钟固件和六个运行环境；EoRa 与 Heltec 均已完成台架采样，当前偏差分别为约 +90 ppm 和 +135 ppm，Heltec 仍未达到正式 ±100 ppm。正式验收前仍需用 GNSS/PPS 或频率计确认频率、复核 PPS 相位和跨节点同步。
 
 ## 11. 构建、烧录和软件测试
 
@@ -1134,13 +1137,148 @@ START 取消时，1003 保持 `state=1`、`queue=0`，说明它没有收到 STAR
 
 证据目录：`tmp/modes_5min_20261124/`。关键文件为 `gateway_lora_probe.json`、`run_modes_std14.log`、`run_modes_p20_noserial.log` 和两节点启动日志。接线变化无；固件未重新烧录；本轮只更新计划和总文档，并新增本机测试日志。
 
+### 12.9 更换 1003 天线后的纯网关 raw/pps 五分钟验收（2026-11-24）
+
+测试目标：更换 1003 天线后，不打开节点串口，直接用 E870 网关完成 START、数据上行和 ACK，并分别跑满 raw 与 pps 各 300 秒。
+
+测试条件：
+
+| 项目 | 值 |
+|---|---|
+| 节点 1003 | EoRa-S3-400TB + IIM-42652，上行 470.7 MHz |
+| 节点 1004 | Heltec V3.2 LF + IIM-42652，上行 470.9 MHz |
+| 固件 | 两节点均为 3.0.1，Si5351 外部时钟环境 |
+| 采样 | 50 Hz、SF6BW125、±4 g、加速度 only |
+| 控制下行 | 470.3 MHz |
+| 网关下行功率 | 27 dBm |
+| START 方式 | 网关 LoRa 广播，1 Hz 重复发送 |
+| 测试时长 | raw 300 秒；pps 300 秒 |
+
+天线检查：
+
+| 指标 | 1003 | 1004 |
+|---|---:|---:|
+| 更换前上行 RSSI | 约 -60 dBm | -35 dBm |
+| 更换后上行 RSSI | -53 至 -54 dBm | -35 dBm |
+| 单节点 DISCOVER，14 dBm | 0/5 | 5/5 |
+| 单节点 DISCOVER，27 dBm | 1/5 | 4/5 |
+
+天线更换后，1003 的 START 在 27 dBm 连续广播下约 20 帧内确认，说明下行已恢复到可启动水平。单次 DISCOVER 仍常丢失，链路余量偏低。
+
+raw 结果，run 1311206338：
+
+| 指标 | 1003 | 1004 |
+|---|---:|---:|
+| 回传包 | 601 | 601 |
+| 样本 | 15007 | 15007 |
+| 重复包 | 0 | 0 |
+| 序列缺口 | 0 | 0 |
+| 重传率 | 0% | 0% |
+| 到达率 | 100% | 100% |
+| 10 秒内到达率 | 100% | 100% |
+| 最大估计延迟 | 7699.222 ms | 6147.410 ms |
+| 最终状态 | 待机，queue=0 | 待机，queue=0 |
+
+pps 结果，run 3714831341：
+
+| 指标 | 1003 | 1004 |
+|---|---:|---:|
+| 回传包 | 601 | 601 |
+| 样本 | 15007 | 15007 |
+| 重复包 | 0 | 0 |
+| 序列缺口 | 0 | 0 |
+| 重传率 | 0% | 0% |
+| 到达率 | 100% | 100% |
+| 10 秒内到达率 | 99.67% | 100% |
+| 最大估计延迟 | 13657.573 ms | 749.899 ms |
+| 最终状态 | 待机，queue=0 | 待机，queue=0 |
+
+pps 对齐结果：
+
+- `manifest.json` 为 `valid=true`，`reasons=[]`。
+- 公共区间为索引 0–15006，共 15007 行。
+- 两节点均为 601 包、15007 样本，重复 0、缺口 0、late samples 0。
+- `time_axis_source=scheduled_start_plus_sample_index`。
+- `physical_sample_sync=false`：本轮只统一时间标签，不证明两节点物理采样同步。
+
+启动可靠性：
+
+- raw 通过后，不复位直接重跑 pps 时，1003 连续 80 帧 START 未确认，保持 `state=1`。
+- 复位两节点后，同一 pps 测试的 START 在 10 秒内确认，300 秒采集完整通过。
+- 因此连续多次测试前必须复位节点，或先确认节点已回到 `state=1`、`queue=0` 且能回复 DISCOVER。
+
+网关统计：
+
+- raw：`push=806`、`pull=42`、`tx=141`、`tx_ack=141`、`invalid=0`。
+- pps：`push=839`、`pull=42`、`tx=141`、`tx_ack=141`、`invalid=0`。
+
+结论：
+
+- 更换 1003 天线后，纯网关 raw 和 pps 各 5 分钟均通过接收验收。
+- 1003 的丢包、重传和卡死问题随天线更换消失，主因是 1003 的射频链路，不是网关或 ACK 软件。
+- 1003 的上行 RSSI 仍明显低于 1004，单次 DISCOVER 命中率低，后续必须固定天线和射频座。
+- pps 时间轴有效，但跨节点物理同步仍未通过。
+
+证据：
+
+- raw 数据：`data/e870/run_1311206338/`。
+- pps 数据：`data/e870/run_3714831341/`。
+- pps 对齐：`data/e870/run_3714831341/pps_sync/manifest.json` 和 `aligned_acceleration.csv`。
+- 测试记录：`tmp/gateway_retest_20261124/`。
+- 文件变化：只更新 `PROJECT_PLAN.md` 和 `docs/PROJECT_MASTER.md`；未重新烧录固件；未提交 Git。
+
+### 12.10 PPS参考格式修订与软件验证（2026-11-25）
+
+测试目标：按参考文件 `pps_aligned/sensor1001/20260812/tx_usb_capacity.csv` 的目录、表头和本地时间格式，修改 PPS 模式的输出结构，并确认 50 Hz 和 100 Hz 下每个传感器的时间戳逐行相同。
+
+修改内容：
+
+- 逻辑样本序号由预约启动时刻和包首时间计算，不再按已收样本累计数编号。
+- 统一时间轴只按 50 Hz 的 20 ms 或 100 Hz 的 10 ms 网格生成。
+- 时间格式改为本地 `Asia/Hong_Kong` 时间 `YYYY/M/D HH:MM:SS.ffff`。
+- 输出改为 `pps_aligned/run_<run>/sensor<node>/<YYYYMMDD>/<capture_name>.csv`。
+- 包缺口不再使整次结果无效；默认只输出所有传感器共有的逻辑序号，缺口保留为空档。
+
+软件验证：
+
+| 项目 | 结果 |
+|---|---|
+| 完整单元测试 | 94/94 通过 |
+| 50 Hz 两传感器时间戳 | 逐行相同，间隔 20 ms |
+| 100 Hz 两传感器时间戳 | 逐行相同，间隔 10 ms |
+| 单样本缺口 | 保留为 40 ms 空档，不补零，`valid=true` |
+| `union` 策略 | 保留全部逻辑序号，缺失字段为空 |
+| 日期目录和文件名 | 与参考结构一致 |
+| 300 秒仿真，50 Hz | 15001 行，两传感器时间戳相同 |
+| 300 秒仿真，100 Hz | 30001 行，两传感器时间戳相同 |
+
+仿真样例行：
+
+```csv
+datetime,ax,ay,az
+2027/1/15 16:00:00.0000,0.1224365234375,0.0,0.0
+2027/1/15 16:00:00.0200,0.1224365234375,0.0,0.0
+```
+
+限制：
+
+- 本轮只做软件验证，没有执行实机 50 Hz 或 100 Hz PPS 采集。
+- `physical_sample_sync=false` 保持不变；统一时间戳不等于物理采样瞬间同步。
+- 100 Hz 的 LoRa、E870 接收和 ACK 仍需实机验收。
+
+证据：
+
+- 测试：`tests/test_e870_v3.py`。
+- 仿真输出：`tmp/pps_sim_50/`、`tmp/pps_sim_100/`。
+- 文件变化：`host/recorder.py`、`host/gateway.py`、`host/__main__.py`、`host/gui.py`、`tests/test_e870_v3.py`、`PROJECT_PLAN.md`、`README.md`、`docs/PROJECT_MASTER.md`。
+- Git：本轮未提交。
 ## 13. 已知限制
 
-1. 1003 和 1004 已完成双节点 60 秒接收验收，但双节点 5 分钟稳定性尚未验收。
+1. 1003 和 1004 已完成双节点 raw 和 pps 各 5 分钟接收验收；pps 只统一时间标签，`physical_sample_sync=false`，跨节点物理同步仍未验收。1003 单次 DISCOVER 命中率仍低，连续启动前需要复位或确认节点回到待机。
 2. 8 节点共用 ACK 帧的信道容量和时隙余量尚未测试。
 3. 尚未完成 1→2→4→8 节点扩容。
 4. 尚未完成 8 节点 50 Hz 连续两小时稳定性测试。
-5. 100 Hz USB 采样已通过，但 100 Hz LoRa/SF5 尚未启用，不能只通过修改界面参数绕过。
+5. 100 Hz USB 采样已通过，界面和命令行也已解锁 100 Hz/SF5；但 100 Hz LoRa、E870 接收和 ACK 端到端仍未验收。
 6. 400 ms ACK 发射补偿当前写死在 `host/gateway.py`。
 7. 更换 E870 或网关固件后必须重新标定 ACK 发射延迟。
 8. 外部 32 kHz 时钟当前不合格，正式采样使用传感器内部时钟。
@@ -1342,23 +1480,8 @@ Git 不提交：
 - 编译结果和实机结果分别记录。
 - 采集数据、日志和构建产物不进入提交。
 
-## 节点机械外壳
 
-当前模型：**七四紧凑传感器盒**，合盖外形 **74 × 70 × 50 mm**（长 × 宽 × 高），内腔名义尺寸 **70 × 66 × 46 mm**。盒壁、底板、盒盖及板式支架均为 **2 mm** 厚。
 
-- [SolidWorks 总装](../mechanical/七四紧凑版/七四紧凑传感器盒总装.SLDASM)：`开盖布置` 显示器件，`开盖仅结构` 隐藏器件占位，`合盖检查` 显示封闭外形。`七四紧凑器件占位（不打印）.SLDPRT` 仅用于检查净空。
-- [STL 打印目录](../mechanical/七四紧凑版/STL)：`七四紧凑盒体.STL` 和 `七四紧凑盒盖.STL` 各打印一件。CAD、STL 和生成工具留在本机，不提交或上传。
 
-| 部位 | 当前设计 |
-|---|---|
-| 电池盒与电源板 | 69 × 34 × 18 mm 电池盒与 59.5 × 25.8 mm 电源模块在底层并排平放；电源板元件面朝上。 |
-| EoRa | 屏幕朝上，两端由盒壁上的安装耳承托。接口端的小支撑耳伸到板下约 1 mm，离 Type-C 插座占位约 0.7 mm。双孔端为两个 Ø2 mm 孔，中间留 15 mm 槽。板下按 18 mm 预留插头和弯线；使用原 23 mm 预留时会与电池区域重叠。 |
-| GNSS | 两个固定耳从内壁伸出 11 mm，每耳一个 Ø2.6 mm 孔，孔距暂按 20.5 mm；中央留插线槽，陶瓷面朝上。 |
-| 传感器 | 右侧贴两面壁的 18 × 24 × 2 mm 支撑板，两个 Ø2 mm 孔距贴壁边 3 mm，中心距 19 mm，排针侧留空。与电源最高元件错开，不沿用旧版 15 mm 竖向净距。 |
-| 对外开孔 | 短边 Type-C 10 × 11 mm，相邻长边 LoRa Ø7 mm；不建天线实体。 |
-
-- 装配：先装平放的电池盒和电源板，再装 GNSS、传感器并走线；EoRa 接好背面线束后放上支撑耳，固定双孔端，最后合盖。切片时检查壁挂耳与开孔上沿的支撑。
-- 2026-11-24：按确认示意图新建模型，不覆盖旧版。CAD 生成程序编译通过；含器件占位的合盖组合未发现实体干涉。总装保存、关闭、重开后，三个配置无实体干涉；两种 STL 通过封闭网格与毫米比例检查。未试印、未接线、未编译或烧录固件。Git 基线 `85795a2`。
-- 下一步：实测插好线的 EoRa 板下占用、GNSS 螺钉头高度和 Type-C 插入深度。模型中屏幕和 GNSS 上方名义余量分别为 0.9 mm 和 1.2 mm，不能替代试装。
 
 
